@@ -1,0 +1,40 @@
+/*
+ * Windows resources for PuTTYTab.
+ */
+
+#include "../rcstuff.h"
+#include "puttytab-rc.h"
+
+#define APPNAME "PuTTYTab"
+#define APPDESC "PuTTY标签式会话管理器"
+
+IDI_PUTTYTAB ICON "../putty.ico"
+
+IDD_COMMAND_LINE DIALOGEX 0, 0, 296, 79
+STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "通过参数打开PuTTY会话"
+FONT 9, "宋体"
+BEGIN
+    LTEXT "传递给putty.exe的参数：", -1, 7, 8, 282, 10
+    EDITTEXT IDC_TEXT_VALUE, 7, 22, 282, 14, ES_AUTOHSCROLL
+    LTEXT "例如： -ssh user@example.com -P 22", -1, 7, 41, 190, 10
+    DEFPUSHBUTTON "打开(&O)", IDOK, 184, 58, 50, 14
+    PUSHBUTTON "取消(&C)", IDCANCEL, 239, 58, 50, 14
+END
+
+IDD_RENAME_TAB DIALOGEX 0, 0, 296, 61
+STYLE DS_SETFONT | DS_MODALFRAME | DS_FIXEDSYS | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "重命名标签"
+FONT 9, "宋体"
+BEGIN
+    LTEXT "标签名称 (留空则使用 PuTTY 窗口标题)：", -1, 7, 8, 282, 10
+    EDITTEXT IDC_TEXT_VALUE, 7, 22, 282, 14, ES_AUTOHSCROLL
+    DEFPUSHBUTTON "确定(&O)", IDOK, 184, 40, 50, 14
+    PUSHBUTTON "取消(&C)", IDCANCEL, 239, 40, 50, 14
+END
+
+#ifndef NO_MANIFESTS
+1 RT_MANIFEST "puttytab.mft"
+#endif /* NO_MANIFESTS */
+
+#include "../version.rc2"
