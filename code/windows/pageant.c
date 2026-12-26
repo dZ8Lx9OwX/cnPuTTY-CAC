@@ -24,7 +24,7 @@
 #ifdef PUTTY_CAC
 #include "cert_common.h"
 char* pageant_nth_ssh2_comment(int i);
-char* pageant_nth_ssh2_string(int i);
+char* pageant_nth_ssh2_string(int i, bool include_subject);
 bool pageant_nth_ssh2_is_provider(int i);
 bool pageant_ssh2_blob_is_provider(ptrlen blob);
 #endif // PUTTY_CAC
@@ -94,6 +94,8 @@ static int initial_menuitems_count;
 #define IDM_SCONLY   0x0180
 #define IDM_NOEXPR   0x0190
 #define IDM_TRUSTED  0x01A0
+static bool cert_list_loading = true;
+static bool cert_list_save_pending = false;
 #endif // PUTTY_CAC
 
 /*
@@ -508,6 +510,11 @@ void keylist_update(void)
 #ifdef PUTTY_CAC
     if (cert_save_cert_list_enabled(CERT_QUERY))
     {
+        if (cert_list_loading)
+        {
+            cert_list_save_pending = true;
+            return;
+        }
         /* initialize a double-null terminated string */
         char* slist = snewn(2, char);
         int slistsize = 0;
@@ -855,6 +862,7 @@ static INT_PTR CALLBACK KeyListProc(HWND hwnd, UINT msg,
         case IDC_KEYLIST_CLIP_THUMB: /* copy thumbprint to clipboard */
 		{
             BOOL clipkey = LOWORD(wParam) == IDC_KEYLIST_CLIP_KEY;
+			bool include_subject = GetKeyState(VK_SHIFT) >= 0;
 			int numSelected = SendDlgItemMessage(hwnd, IDC_KEYLIST_LISTBOX, LB_GETSELCOUNT, 0, 0);
 			if (numSelected == 0) return 0;
 
@@ -878,7 +886,7 @@ static INT_PTR CALLBACK KeyListProc(HWND hwnd, UINT msg,
 				// handle request for the key format
 				LPSTR szClipStringAddon = NULL;
 				if (clipkey)
-					szClipStringAddon = pageant_nth_ssh2_string(ssh2Index);
+					szClipStringAddon = pageant_nth_ssh2_string(ssh2Index, include_subject);
 
 				// handle request for the comment
 				else if (provider_backed && comment && cert_is_certpath(comment))
@@ -1575,7 +1583,7 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT message,
 		  CheckMenuItem(systray_menu, IDM_SAVELIST, iNewState);
 		  DWORD SaveCertListEnabled = (iNewState == MF_CHECKED);
 		  cert_save_cert_list_enabled(SaveCertListEnabled ? CERT_SET : CERT_UNSET);
-		  RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, "SaveCertListEnabled", REG_DWORD, &SaveCertListEnabled, sizeof(DWORD));
+		  if (SaveCertListEnabled) keylist_update();
 	  } break;
 	  case IDM_PINCACHE: {
 		  DWORD iItem = CheckMenuItem(systray_menu, IDM_PINCACHE, MF_CHECKED);
@@ -1583,7 +1591,6 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT message,
 		  CheckMenuItem(systray_menu, IDM_PINCACHE, iNewState);
 		  DWORD ForcePinCaching = (iNewState == MF_CHECKED);
 		  cert_cache_enabled(ForcePinCaching ? CERT_SET : CERT_UNSET);
-		  RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, "ForcePinCaching", REG_DWORD, &ForcePinCaching, sizeof(DWORD));
 	  } break;
 	  case IDM_X509AUTH: {
 		  BOOL bEnabled = cert_auth_x509_enabled(cert_auth_x509_enabled(CERT_QUERY) ? CERT_UNSET : CERT_SET);
@@ -1597,7 +1604,6 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT message,
 		  CheckMenuItem(systray_menu, IDM_CERTAUTH, iNewState);
 		  DWORD CertAuthPrompting = (iNewState == MF_CHECKED);
 		  cert_auth_prompting(CertAuthPrompting ? CERT_SET : CERT_UNSET);
-		  RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, "CertAuthPrompting", REG_DWORD, &CertAuthPrompting, sizeof(DWORD));
 	  } break;
 	  case IDM_SCONLY: {
 		  DWORD iItem = CheckMenuItem(systray_menu, IDM_SCONLY, MF_CHECKED);
@@ -1605,7 +1611,6 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT message,
 		  CheckMenuItem(systray_menu, IDM_SCONLY, iNewState);
 		  DWORD SmartCardLogonCertsOnly = (iNewState == MF_CHECKED);
 		  cert_smartcard_certs_only(SmartCardLogonCertsOnly ? CERT_SET : CERT_UNSET);
-		  RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, "SmartCardLogonCertsOnly", REG_DWORD, &SmartCardLogonCertsOnly, sizeof(DWORD));
 	  } break;
       case IDM_TRUSTED: {
           DWORD iItem = CheckMenuItem(systray_menu, IDM_TRUSTED, MF_CHECKED);
@@ -1613,7 +1618,6 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT message,
           CheckMenuItem(systray_menu, IDM_TRUSTED, iNewState);
           DWORD TrustedCertsOnly = (iNewState == MF_CHECKED);
           cert_trusted_certs_only(TrustedCertsOnly ? CERT_SET : CERT_UNSET);
-          RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, "TrustedCertsOnly", REG_DWORD, &TrustedCertsOnly, sizeof(DWORD));
       } break;
 	  case IDM_NOEXPR: {
 		  DWORD iItem = CheckMenuItem(systray_menu, IDM_NOEXPR, MF_CHECKED);
@@ -1621,7 +1625,6 @@ static LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT message,
 		  CheckMenuItem(systray_menu, IDM_NOEXPR, iNewState);
 		  DWORD IgnoreExpiredCerts = (iNewState == MF_CHECKED);
 		  cert_ignore_expired_certs(IgnoreExpiredCerts ? CERT_SET : CERT_UNSET);
-		  RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, "IgnoreExpiredCerts", REG_DWORD, &IgnoreExpiredCerts, sizeof(DWORD));
 	  } break;
 #endif // PUTTY_CAC
           case IDM_REMOVE_ALL:
@@ -2206,6 +2209,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
         }
         sfree(szKey);
     }
+
+    cert_list_loading = false;
+    if (cert_list_save_pending) keylist_update();
 
     AppendMenu(systray_menu, MF_ENABLED, IDM_VIEWKEYS, "查看密钥/证书");
 	AppendMenu(systray_menu, MF_ENABLED, IDM_ADDKEY, "添加PuTTY密钥");

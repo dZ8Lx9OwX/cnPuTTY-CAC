@@ -50,6 +50,8 @@ fido_public_key_buffer_t;
 typedef struct _fido_algorithm_details_t
 {
 	LPCSTR sAlgorithm;
+	LPCSTR sCreateAlgorithm;
+	LPSTR sCertAlgorithm;
 	LPCWSTR sHashAlgorithm;
 	DWORD iSignaturePartSize;
 	BOOL bEd25519;
@@ -74,7 +76,66 @@ struct GetAttestationThreadParams
 	PCWEBAUTHN_CLIENT_DATA pWebAuthNClientData;
 	PCWEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS pWebAuthNGetAssertionOptions;
 	PWEBAUTHN_ASSERTION ppWebAuthNAssertion;
+	HRESULT hResult;
 };
+
+static HRESULT fido_last_webauthn_error = S_OK;
+
+HRESULT fido_get_last_error(VOID)
+{
+	return fido_last_webauthn_error;
+}
+
+LPCWSTR fido_get_last_error_name(VOID)
+{
+	return WebAuthNGetErrorName(fido_last_webauthn_error);
+}
+
+static HWND cert_fido_get_assertion_hwnd(VOID)
+{
+	HWND hWnd = GetForegroundWindow();
+	if (hWnd != NULL && IsWindow(hWnd) && IsWindowVisible(hWnd))
+		return hWnd;
+
+	hWnd = cert_get_parent_hwnd();
+	if (hWnd != NULL && IsWindow(hWnd))
+		return hWnd;
+
+	hWnd = GetActiveWindow();
+	if (hWnd != NULL && IsWindow(hWnd))
+		return hWnd;
+
+	return GetDesktopWindow();
+}
+
+static DWORD cert_fido_wait_for_thread(HANDLE hThread)
+{
+	// wait for thread to complete while dispatching messages
+	BOOL bQuit = FALSE;
+	int iQuitCode = 0;
+	while (MsgWaitForMultipleObjects(1, &hThread, FALSE, INFINITE, QS_ALLINPUT) == (WAIT_OBJECT_0 + 1))
+	{
+		MSG tMsg;
+		while (PeekMessage(&tMsg, NULL, 0, 0, PM_REMOVE))
+		{
+			if (tMsg.message == WM_QUIT)
+			{
+				bQuit = TRUE;
+				iQuitCode = (int)tMsg.wParam;
+				continue;
+			}
+			TranslateMessage(&tMsg);
+			DispatchMessage(&tMsg);
+		}
+	}
+
+	// wait for thread to complete
+	DWORD iExitCode;
+	GetExitCodeThread(hThread, &iExitCode);
+	CloseHandle(hThread);
+	if (bQuit) PostQuitMessage(iQuitCode);
+	return iExitCode;
+}
 
 static INIT_ONCE fido_webauthn_once = INIT_ONCE_STATIC_INIT;
 static BOOL fido_webauthn_loaded = FALSE;
@@ -107,29 +168,27 @@ DWORD WINAPI WebAuthNAuthenticatorGetAssertionThread(LPVOID lpParam)
 {
 	struct GetAttestationThreadParams* pParams = lpParam;
 
-	HRESULT hMakeResult = WebAuthNAuthenticatorGetAssertion(pParams->hWnd, pParams->pwszRpId,
+	pParams->hResult = WebAuthNAuthenticatorGetAssertion(pParams->hWnd, pParams->pwszRpId,
 		pParams->pWebAuthNClientData, pParams->pWebAuthNGetAssertionOptions, &pParams->ppWebAuthNAssertion);
-	if (hMakeResult != S_OK)
+	if (pParams->hResult != S_OK)
 	{
-		if (pParams->hWnd != NULL) PostMessage(pParams->hWnd, WM_USER, 0, 0);
 		ExitThread(1);
 		return FALSE;
 	}
 
-	if (pParams->hWnd != NULL) PostMessage(pParams->hWnd, WM_USER, 0, 0);
 	ExitThread(0);
 	return TRUE;
 }
 
 static const fido_algorithm_details_t fido_algorithms[] = {
-	{ "sk-ecdsa-sha2-nistp256@openssh.com", WEBAUTHN_HASH_ALGORITHM_SHA_256, 32, FALSE, -7, 2, 1,
-		BCRYPT_ECDSA_PUBLIC_P256_MAGIC },
-	{ "sk-ecdsa-sha2-nistp384@openssh.com", WEBAUTHN_HASH_ALGORITHM_SHA_384, 48, FALSE, -35, 2, 2,
-		BCRYPT_ECDSA_PUBLIC_P384_MAGIC },
-	{ "sk-ecdsa-sha2-nistp521@openssh.com", WEBAUTHN_HASH_ALGORITHM_SHA_512, 66, FALSE, -36, 2, 3,
-		BCRYPT_ECDSA_PUBLIC_P521_MAGIC },
-	{ "sk-ssh-ed25519@openssh.com", WEBAUTHN_HASH_ALGORITHM_SHA_256, 32, TRUE, -8, 1, 6,
-		BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC },
+	{ "sk-ecdsa-sha2-nistp256@openssh.com", "ecdsa-sha2-nistp256", szOID_ECDSA_SHA256,
+		WEBAUTHN_HASH_ALGORITHM_SHA_256, 32, FALSE, -7, 2, 1, BCRYPT_ECDSA_PUBLIC_P256_MAGIC },
+	{ "sk-ecdsa-sha2-nistp384@openssh.com", "ecdsa-sha2-nistp384", szOID_ECDSA_SHA384,
+		WEBAUTHN_HASH_ALGORITHM_SHA_384, 48, FALSE, -35, 2, 2, BCRYPT_ECDSA_PUBLIC_P384_MAGIC },
+	{ "sk-ecdsa-sha2-nistp521@openssh.com", "ecdsa-sha2-nistp521", szOID_ECDSA_SHA512,
+		WEBAUTHN_HASH_ALGORITHM_SHA_512, 66, FALSE, -36, 2, 3, BCRYPT_ECDSA_PUBLIC_P521_MAGIC },
+	{ "sk-ssh-ed25519@openssh.com", "ssh-ed25519", szOID_ED25519,
+		WEBAUTHN_HASH_ALGORITHM_SHA_256, 32, TRUE, -8, 1, 6, BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC },
 };
 
 static const fido_algorithm_details_t* cert_fido_lookup_algorithm(LPCSTR sAlgorithm)
@@ -571,7 +630,7 @@ BYTE* cert_fido_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 
 	//  fetch assertion 
 	struct GetAttestationThreadParams pParams = { 0 };
-	pParams.hWnd = GetForegroundWindow();
+	pParams.hWnd = cert_fido_get_assertion_hwnd();
 	pParams.pWebAuthNClientData = &tClientData;
 	pParams.pWebAuthNGetAssertionOptions = &tAssertionOptions;
 	pParams.pwszRpId = szAppIdUnicode;
@@ -582,29 +641,15 @@ BYTE* cert_fido_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 		return NULL;
 	}
 
-	// wait for message to complete
-	if (pParams.hWnd != NULL && GetWindowThreadProcessId(pParams.hWnd, NULL) == GetCurrentThreadId())
+	// wait for thread to complete while dispatching messages
+	DWORD iExitCode = cert_fido_wait_for_thread(hThread);
+	fido_last_webauthn_error = pParams.hResult;
+	if (iExitCode != 0 || pParams.ppWebAuthNAssertion == NULL)
 	{
-		for (MSG tMsg; GetMessage(&tMsg, NULL, 0, 0) > 0;)
-		{
-			if (tMsg.message == WM_USER) break;
-			TranslateMessage(&tMsg);
-			DispatchMessage(&tMsg);
-		}
-	}
-
-	// wait for thread to complete
-	DWORD iExitCode;
-	WaitForSingleObject(hThread, INFINITE);
-	GetExitCodeThread(hThread, &iExitCode);
-	CloseHandle(hThread);
-	if (iExitCode != 0)
-	{
-		free(pCredentialId);
-		return NULL;
-	}
-	if (pParams.ppWebAuthNAssertion == NULL)
-	{
+		WCHAR szDbg[256];
+		wsprintfW(szDbg, L"PuTTY-CAC FIDO: WebAuthNAuthenticatorGetAssertion failed: 0x%08lX (%ls)\n",
+			pParams.hResult, WebAuthNGetErrorName(pParams.hResult));
+		OutputDebugStringW(szDbg);
 		free(pCredentialId);
 		return NULL;
 	}
@@ -665,14 +710,9 @@ static BOOL cert_fido_get_cert(PBCRYPT_ECCKEY_BLOB pPubKeyBlob, DWORD iPublicKey
 
 	//  determine algorithm for cert creation
 	fido_public_key_buffer_t tPublicKeyTemp = { 0 };
-	LPSTR sAlgo = NULL;
-	if (pPubKeyBlob->dwMagic == BCRYPT_ECDSA_PUBLIC_P256_MAGIC) sAlgo = szOID_ECDSA_SHA256;
-	if (pPubKeyBlob->dwMagic == BCRYPT_ECDSA_PUBLIC_P384_MAGIC) sAlgo = szOID_ECDSA_SHA384;
-	if (pPubKeyBlob->dwMagic == BCRYPT_ECDSA_PUBLIC_P521_MAGIC) sAlgo = szOID_ECDSA_SHA512;
-	if (pPubKeyBlob->dwMagic == BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC)
+	if (pAlgorithm->bEd25519)
 	{
 		// windows does not support eddsa so we mark it ecdsa and adjust in other functions
-		sAlgo = szOID_ED25519;
 		memcpy(&tPublicKeyTemp, pPubKeyBlob, iPublicKeyBufferSize);
 		pPubKeyBlob = &tPublicKeyTemp.tHeader;
 		pPubKeyBlob->dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
@@ -705,7 +745,7 @@ static BOOL cert_fido_get_cert(PBCRYPT_ECCKEY_BLOB pPubKeyBlob, DWORD iPublicKey
 		// create the certificate and add to store
 		SYSTEMTIME tSystemTime;
 		GetSystemTime(&tSystemTime);
-		CRYPT_ALGORITHM_IDENTIFIER SignatureAlgorithm = { sAlgo, 0 };
+		CRYPT_ALGORITHM_IDENTIFIER SignatureAlgorithm = { pAlgorithm->sCertAlgorithm, 0 };
 		*ppCertCtx = CertCreateSelfSignCertificate(hKeyHandle, &SubjectName,
 			CERT_CREATE_SELFSIGN_NO_SIGN | CERT_CREATE_SELFSIGN_NO_KEY_INFO, NULL,
 			&SignatureAlgorithm, &tSystemTime, &tSystemTime, NULL);
@@ -798,23 +838,22 @@ struct MakeCredentialThreadParams
 	PCWEBAUTHN_CLIENT_DATA pWebAuthNClientData;
 	PCWEBAUTHN_AUTHENTICATOR_MAKE_CREDENTIAL_OPTIONS pWebAuthNMakeCredentialOptions;
 	PWEBAUTHN_CREDENTIAL_ATTESTATION ppWebAuthNCredentialAttestation;
+	HRESULT hResult;
 };
 
 DWORD WINAPI WebAuthNAuthenticatorMakeCredentialThread(LPVOID lpParam)
 {
 	struct MakeCredentialThreadParams* pParams = lpParam;
 
-	HRESULT hMakeResult = WebAuthNAuthenticatorMakeCredential(pParams->hWnd, pParams->pRpInformation,
+	pParams->hResult = WebAuthNAuthenticatorMakeCredential(pParams->hWnd, pParams->pRpInformation,
 		pParams->pUserInformation, pParams->pPubKeyCredParams, pParams->pWebAuthNClientData,
 		pParams->pWebAuthNMakeCredentialOptions, &pParams->ppWebAuthNCredentialAttestation);
-	if (hMakeResult != S_OK)
+	if (pParams->hResult != S_OK)
 	{
-		if (pParams->hWnd != NULL) PostMessage(pParams->hWnd, WM_USER, 0, 0);
 		ExitThread(1);
 		return FALSE;
 	}
 
-	if (pParams->hWnd != NULL) PostMessage(pParams->hWnd, WM_USER, 0, 0);
 	ExitThread(0);
 	return TRUE;
 }
@@ -830,34 +869,15 @@ BOOL fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplicatio
 	if (MultiByteToWideChar(CP_UTF8, 0, szApplication, -1, szAppIdUnicode, _countof(szAppIdUnicode)) == 0) return FALSE;
 	if (MultiByteToWideChar(CP_UTF8, 0, szDisplayName, -1, szAppDisplayUnicode, _countof(szAppDisplayUnicode)) == 0) return FALSE;
 
-	LONG iWebAuthAlt = 0;
-	LPCSTR sSecurityKeyAlgorithm = NULL;
-	if (strcmp(szAlgName, "ecdsa-sha2-nistp256") == 0)
+	const fido_algorithm_details_t* pAlgorithm = NULL;
+	for (size_t i = 0; i < _countof(fido_algorithms); i++)
 	{
-		iWebAuthAlt = WEBAUTHN_COSE_ALGORITHM_ECDSA_P256_WITH_SHA256;
-		sSecurityKeyAlgorithm = "sk-ecdsa-sha2-nistp256@openssh.com";
+		if (strcmp(szAlgName, fido_algorithms[i].sCreateAlgorithm) == 0)
+		{
+			pAlgorithm = &fido_algorithms[i];
+			break;
+		}
 	}
-	else if (strcmp(szAlgName, "ecdsa-sha2-nistp384") == 0)
-	{
-		iWebAuthAlt = WEBAUTHN_COSE_ALGORITHM_ECDSA_P384_WITH_SHA384;
-		sSecurityKeyAlgorithm = "sk-ecdsa-sha2-nistp384@openssh.com";
-	}
-	else if (strcmp(szAlgName, "ecdsa-sha2-nistp521") == 0)
-	{
-		iWebAuthAlt = WEBAUTHN_COSE_ALGORITHM_ECDSA_P521_WITH_SHA512;
-		sSecurityKeyAlgorithm = "sk-ecdsa-sha2-nistp521@openssh.com";
-	}
-	else if (strcmp(szAlgName, "ssh-ed25519") == 0)
-	{
-		iWebAuthAlt = WEBAUTHN_COSE_ALGORITHM_EDDSA_ED25519;
-		sSecurityKeyAlgorithm = "sk-ssh-ed25519@openssh.com";
-	}
-	else
-	{
-		return FALSE;
-	}
-	const fido_algorithm_details_t* pAlgorithm =
-		cert_fido_lookup_algorithm(sSecurityKeyAlgorithm);
 	if (pAlgorithm == NULL) return FALSE;
 	DWORD iSigBytes = pAlgorithm->iSignaturePartSize;
 
@@ -874,7 +894,7 @@ BOOL fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplicatio
 	tUserInfo.pwszIcon = NULL;
 
 	WEBAUTHN_COSE_CREDENTIAL_PARAMETER tCoseParam = { WEBAUTHN_COSE_CREDENTIAL_PARAMETER_CURRENT_VERSION };
-	tCoseParam.lAlg = iWebAuthAlt;
+	tCoseParam.lAlg = pAlgorithm->iCoseAlgorithm;
 	tCoseParam.pwszCredentialType = WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY;
 
 	WEBAUTHN_COSE_CREDENTIAL_PARAMETERS WebAuthNCredentialParameters = { 0 };
@@ -910,7 +930,7 @@ BOOL fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplicatio
 
 	//  create new credential on the key on a seperate thread
 	struct MakeCredentialThreadParams pParams = { 0 };
-	pParams.hWnd = GetForegroundWindow();
+	pParams.hWnd = cert_fido_get_assertion_hwnd();
 	pParams.pPubKeyCredParams = &WebAuthNCredentialParameters;
 	pParams.pRpInformation = &tEntityInfo;
 	pParams.pUserInformation = &tUserInfo;
@@ -919,23 +939,17 @@ BOOL fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplicatio
 	HANDLE hThread = CreateThread(NULL, 0, WebAuthNAuthenticatorMakeCredentialThread, &pParams, 0, NULL);
 	if (hThread == NULL) return FALSE;
 
-	// wait for message to complete
-	if (pParams.hWnd != NULL && GetWindowThreadProcessId(pParams.hWnd, NULL) == GetCurrentThreadId())
+	// wait for thread to complete while dispatching messages
+	DWORD iExitCode = cert_fido_wait_for_thread(hThread);
+	fido_last_webauthn_error = pParams.hResult;
+	if (iExitCode != 0)
 	{
-		for (MSG tMsg; GetMessage(&tMsg, NULL, 0, 0) > 0; )
-		{
-			if (tMsg.message == WM_USER) break;
-			TranslateMessage(&tMsg);
-			DispatchMessage(&tMsg);
-		}
+		WCHAR szDbg[256];
+		wsprintfW(szDbg, L"PuTTY-CAC FIDO: WebAuthNAuthenticatorMakeCredential failed: 0x%08lX (%ls)\n",
+			pParams.hResult, WebAuthNGetErrorName(pParams.hResult));
+		OutputDebugStringW(szDbg);
+		return FALSE;
 	}
-
-	// wait for thread to complete
-	DWORD iExitCode;
-	WaitForSingleObject(hThread, INFINITE);
-	GetExitCodeThread(hThread, &iExitCode);
-	CloseHandle(hThread);
-	if (iExitCode != 0) return FALSE;
 
 	PWEBAUTHN_CREDENTIAL_ATTESTATION pAttestation = pParams.ppWebAuthNCredentialAttestation;
 	if (pAttestation == NULL || pAttestation->pbAuthenticatorData == NULL || pAttestation->pbCredentialId == NULL ||
@@ -949,7 +963,7 @@ BOOL fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplicatio
 	// Decode and persist only a fully validated credential.
 	fido_public_key_buffer_t tPublicKey;
 	DWORD iPublicKeyLen = 0;
-	BOOL bDecoded = cert_fido_decode_credential(sSecurityKeyAlgorithm, pAttestation->pbAuthenticatorData,
+	BOOL bDecoded = cert_fido_decode_credential(pAlgorithm->sAlgorithm, pAttestation->pbAuthenticatorData,
 		pAttestation->cbAuthenticatorData, pAttestation->pbCredentialId, pAttestation->cbCredentialId,
 		&tPublicKey, &iPublicKeyLen);
 	BOOL bStored = bDecoded && cert_fido_store_credential(szAppIdUnicode, (LPCBYTE)&tPublicKey, iPublicKeyLen,
@@ -986,6 +1000,16 @@ LPWSTR fido_get_user_id()
 	return sSidString;
 }
 
+static BOOL fido_get_importer_path(WCHAR* sPath)
+{
+	DWORD iLen = GetModuleFileNameW(NULL, sPath, MAX_PATH);
+	if (iLen == 0 || iLen >= MAX_PATH) return FALSE;
+	WCHAR* sSlash = wcsrchr(sPath, L'\\');
+	if (sSlash == NULL || sSlash + 1 - sPath + _countof(L"puttyimp.exe") > MAX_PATH) return FALSE;
+	wcscpy(sSlash + 1, L"puttyimp.exe");
+	return TRUE;
+}
+
 BOOL fido_delete_key(LPCSTR szCert)
 {
 	// split on the hint symbol to get the appid
@@ -999,11 +1023,14 @@ BOOL fido_delete_key(LPCSTR szCert)
 
 	// construct path to puttyimp from the current directory
 	WCHAR szProgPath[MAX_PATH];
-	GetModuleFileNameW(NULL, szProgPath, MAX_PATH);
-	wcsrchr(szProgPath, '\\')[1] = '\0';
-	wcscat(szProgPath, L"puttyimp.exe");
-	WCHAR szParams[MAX_PATH];
-	wsprintfW(szParams, L"--delete-fido \"%s\" \"%s\"", szAppIdUnicode, sSidString);
+	if (!fido_get_importer_path(szProgPath))
+	{
+		LocalFree(sSidString);
+		return FALSE;
+	}
+	size_t iParamsLen = wcslen(szAppIdUnicode) + wcslen(sSidString) + _countof(L"--delete-fido \"\" \"\"");
+	WCHAR* szParams = snewn(iParamsLen, WCHAR);
+	swprintf_s(szParams, iParamsLen, L"--delete-fido \"%s\" \"%s\"", szAppIdUnicode, sSidString);
 	LocalFree(sSidString);
 
 	// warn user about elevation prompt user
@@ -1012,8 +1039,10 @@ BOOL fido_delete_key(LPCSTR szCert)
 		L"导致提升权限的提示。", L"FIDO密钥删除", MB_SYSTEMMODAL | MB_ICONINFORMATION | MB_OK);
 
 	// launch importer
-	if ((INT_PTR)ShellExecuteW(GetForegroundWindow(),
-		L"runas", szProgPath, szParams, NULL, SW_SHOW) <= 32)
+	INT_PTR iResult = (INT_PTR)ShellExecuteW(GetForegroundWindow(),
+		L"runas", szProgPath, szParams, NULL, SW_SHOW);
+	sfree(szParams);
+	if (iResult <= 32)
 	{
 		// notify user upon error
 		MessageBoxW(NULL, L"PuTTYImp进程未能正确启动。"
@@ -1034,11 +1063,13 @@ VOID fido_import_keys()
 
 	// construct path to puttyimp from the current directory
 	WCHAR szProgPath[MAX_PATH];
-	GetModuleFileNameW(NULL, szProgPath, MAX_PATH);
-	wcsrchr(szProgPath, '\\')[1] = '\0';
-	wcscat(szProgPath, L"puttyimp.exe");
+	if (!fido_get_importer_path(szProgPath))
+	{
+		LocalFree(sSidString);
+		return;
+	}
 	WCHAR szParams[MAX_PATH];
-	wsprintfW(szParams, L"--import-fido %s", sSidString);
+	swprintf_s(szParams, _countof(szParams), L"--import-fido %s", sSidString);
 	LocalFree(sSidString);
 
 	// warn user about elevation prompt user

@@ -105,7 +105,11 @@ EXTERN BOOL cert_sign_for_keyalg(LPCSTR szCert,
 
 // functions used by putty code 
 EXTERN VOID cert_set_busy_cursor(HWND hWnd, BOOL bBusy);
-EXTERN LPSTR cert_key_string(LPCSTR szCert);
+EXTERN VOID cert_set_parent_hwnd(HWND hWnd);
+EXTERN HWND cert_get_parent_hwnd(VOID);
+EXTERN HRESULT fido_get_last_error(VOID);
+EXTERN LPCWSTR fido_get_last_error_name(VOID);
+EXTERN LPSTR cert_key_string(LPCSTR szCert, BOOL bIncludeSubject);
 EXTERN LPSTR cert_subject_string(LPCSTR szCert);
 EXTERN LPSTR cert_prompt(LPCSTR szIden, BOOL bAutoSelect, LPCWSTR sCustomPrompt);
 EXTERN BOOL cert_test_hash(LPCSTR szCert, DWORD iHashRequest);
@@ -124,7 +128,8 @@ EXTERN struct ssh2_userkey * cert_load_key(LPCSTR szCert);
 EXTERN VOID cert_display_cert(LPCSTR szCert, HWND hWnd);
 EXTERN int cert_all_certs(LPSTR ** pszCert);
 EXTERN LPBYTE cert_get_hash(LPCSTR szAlgo, LPCBYTE pDataToHash, DWORD iDataToHashSize, DWORD * iHashedDataSize, BOOL bPrependDigest);
-EXTERN PVOID cert_pin(LPSTR szCert, BOOL bWide, LPVOID szPin);
+EXTERN PVOID cert_pin(LPSTR szCert, BOOL bWide, LPVOID szPin, PBOOL pbCached);
+EXTERN VOID cert_pin_clear(LPCSTR szCert);
 EXTERN PVOID cert_prompt_pin(BOOL bWide);
 EXTERN BOOL cert_capi_delete_key(LPCSTR szCert);
 EXTERN BOOL fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplication, BOOL bResidentKey, BOOL bUserVerification);

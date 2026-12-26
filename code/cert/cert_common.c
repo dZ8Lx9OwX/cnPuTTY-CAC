@@ -27,6 +27,20 @@
 #define PUTTY_REG_POS "Software\\SimonTatham\\PuTTY"
 #endif
 
+static HWND g_cert_parent_hwnd = NULL;
+
+VOID cert_set_parent_hwnd(HWND hWnd)
+{
+	g_cert_parent_hwnd = hWnd;
+}
+
+HWND cert_get_parent_hwnd(VOID)
+{
+	if (g_cert_parent_hwnd != NULL && IsWindow(g_cert_parent_hwnd))
+		return g_cert_parent_hwnd;
+	return NULL;
+}
+
 VOID cert_set_busy_cursor(HWND hWnd, BOOL bBusy)
 {
 	HCURSOR hCursor = LoadCursor(NULL, bBusy ? IDC_WAIT : IDC_ARROW);
@@ -363,17 +377,17 @@ BOOL cert_x509_subject_public_key(LPCBYTE pCert, size_t iCertLen,
 	p = pTbs;
 	pEnd = pTbs + iTbsLen;
 
-	// Require the explicit X.509v3 version field.
-	if (!cert_der_read_tlv(&p, pEnd, &iTag, &pValue, &iValueLen) || iTag != 0xA0)
+	// The version is optional for raw keys; the RFC 6187 blob parser requires v3.
+	if (p < pEnd && *p == 0xA0)
 	{
-		return FALSE;
-	}
-	LPCBYTE pVersion = pValue;
-	LPCBYTE pVersionEnd = pValue + iValueLen;
-	if (!cert_der_read_tlv(&pVersion, pVersionEnd, &iTag, &pValue, &iValueLen) || iTag != 0x02 ||
-		iValueLen != 1 || pValue[0] != 2 || pVersion != pVersionEnd)
-	{
-		return FALSE;
+		if (!cert_der_read_tlv(&p, pEnd, &iTag, &pValue, &iValueLen)) return FALSE;
+		LPCBYTE pVersion = pValue;
+		LPCBYTE pVersionEnd = pValue + iValueLen;
+		if (!cert_der_read_tlv(&pVersion, pVersionEnd, &iTag, &pValue, &iValueLen) || iTag != 0x02 ||
+			iValueLen != 1 || pValue[0] > 2 || pVersion != pVersionEnd)
+		{
+			return FALSE;
+		}
 	}
 
 	// Skip the serial number and four fields preceding SPKI.
@@ -864,6 +878,14 @@ BOOL cert_hash_alg(LPCSTR szAlgo, DWORD iHashRequest,
 BOOL cert_confirm_signing(LPCSTR sFingerPrint, LPCSTR sComment,
 	BOOL bProviderBacked)
 {
+	HWND hWndOwner = GetForegroundWindow();
+	if (hWndOwner == NULL || !IsWindow(hWndOwner))
+		hWndOwner = cert_get_parent_hwnd();
+	if (hWndOwner == NULL || !IsWindow(hWndOwner))
+		hWndOwner = GetActiveWindow();
+	if (hWndOwner != NULL && IsWindow(hWndOwner))
+		cert_set_parent_hwnd(hWndOwner);
+
 	// prompt if usage prompting is enabled
 	if (!cert_auth_prompting(CERT_QUERY)) return TRUE;
 
@@ -882,7 +904,8 @@ BOOL cert_confirm_signing(LPCSTR sFingerPrint, LPCSTR sComment,
 		bIsCert ? "使用者" : "注释", sDescription,
 		"指纹", sFingerPrint != NULL ? sFingerPrint : "",
 		"您是否允许此签名操作？？");
-	int iResponse = MessageBox(NULL, sMessage, "证书和密钥使用确认 - Pageant",
+
+	int iResponse = MessageBox(hWndOwner, sMessage, "证书和密钥使用确认 - Pageant",
 		MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO);
 	sfree(sMessage);
 	sfree(sDescription);
@@ -1403,7 +1426,7 @@ struct ssh2_userkey* cert_load_key(LPCSTR szCert)
 	return cert_load_key_with_x509(szCert, cert_auth_x509_enabled(CERT_QUERY));
 }
 
-LPSTR cert_key_string(LPCSTR szCert)
+LPSTR cert_key_string(LPCSTR szCert, BOOL bIncludeSubject)
 {
 	// sanity check
 	if (szCert == NULL)
@@ -1431,11 +1454,12 @@ LPSTR cert_key_string(LPCSTR szCert)
 
 	// fetch the elements of the string
 	LPSTR szKey = ssh2_pubkey_openssh_str(pUserKey);
-	LPSTR szName = cert_subject_string(szCert);
+	LPSTR szName = bIncludeSubject ? cert_subject_string(szCert) : NULL;
 	LPSTR szHash = cert_get_cert_thumbprint(cert_iden(szCert), pCertContext);
 
-	// append the ssh string, identifier:thumbprint, and certificate subject
-	LPSTR szKeyWithComment = dupprintf("%s %s %s", szKey, szHash, szName);
+	// append the ssh string, identifier:thumbprint, and optional certificate subject
+	LPSTR szKeyWithComment = szName != NULL ?
+		dupprintf("%s %s %s", szKey, szHash, szName) : dupprintf("%s %s", szKey, szHash);
 
 	// clean and return
 	pUserKey->key->vt->freekey(pUserKey->key);
@@ -1818,29 +1842,61 @@ PVOID cert_prompt_pin(BOOL bWide)
 	return szReturn;
 }
 
-PVOID cert_pin(LPSTR szCert, BOOL bWide, LPVOID szPin)
+typedef struct CACHE_ITEM
 {
-	typedef struct CACHE_ITEM
-	{
-		struct CACHE_ITEM* NextItem;
-		LPSTR szCert;
-		VOID* szPin;
-		DWORD iLength;
-		BOOL bWide;
-		DWORD iSize;
-	}
-	CACHE_ITEM;
+	struct CACHE_ITEM* NextItem;
+	LPSTR szCert;
+	VOID* szPin;
+	DWORD iLength;
+	BOOL bWide;
+}
+CACHE_ITEM;
 
-	static CACHE_ITEM* PinCacheList = NULL;
+static CACHE_ITEM* PinCacheList = NULL;
+
+VOID cert_pin_clear(LPCSTR szCert)
+{
+	CACHE_ITEM** ppItem = &PinCacheList;
+	while (*ppItem != NULL)
+	{
+		CACHE_ITEM* hItem = *ppItem;
+		if (szCert != NULL && strcmp(hItem->szCert, szCert) != 0)
+		{
+			ppItem = &hItem->NextItem;
+			continue;
+		}
+		*ppItem = hItem->NextItem;
+		SecureZeroMemory(hItem->szPin, hItem->iLength);
+		sfree(hItem->szPin);
+		sfree(hItem->szCert);
+		sfree(hItem);
+	}
+}
+
+PVOID cert_pin(LPSTR szCert, BOOL bWide, LPVOID szPin, PBOOL pbCached)
+{
+	if (pbCached != NULL) *pbCached = FALSE;
+	if (!cert_cache_enabled(CERT_QUERY)) return szPin == NULL ? cert_prompt_pin(bWide) : NULL;
+	if (szPin != NULL) cert_pin_clear(szCert);
 
 	// attempt to locate the item in the pin cache
 	for (CACHE_ITEM* hCurItem = PinCacheList; hCurItem != NULL; hCurItem = hCurItem->NextItem)
 	{
 		if (strcmp(hCurItem->szCert, szCert) == 0 && hCurItem->bWide == bWide)
 		{
-			VOID* pEncrypted = memcpy(malloc(hCurItem->iLength), hCurItem->szPin, hCurItem->iLength);
-			CryptUnprotectMemory(pEncrypted, hCurItem->iLength, CRYPTPROTECTMEMORY_SAME_PROCESS);
-			return pEncrypted;
+			// Provider callers release returned PINs with free.
+			VOID* pEncrypted = malloc(hCurItem->iLength);
+			if (pEncrypted == NULL) return NULL;
+			memcpy(pEncrypted, hCurItem->szPin, hCurItem->iLength);
+			if (CryptUnprotectMemory(pEncrypted, hCurItem->iLength, CRYPTPROTECTMEMORY_SAME_PROCESS))
+			{
+				if (pbCached != NULL) *pbCached = TRUE;
+				return pEncrypted;
+			}
+			SecureZeroMemory(pEncrypted, hCurItem->iLength);
+			free(pEncrypted);
+			cert_pin_clear(szCert);
+			break;
 		}
 	}
 
@@ -1852,15 +1908,21 @@ PVOID cert_pin(LPSTR szCert, BOOL bWide, LPVOID szPin)
 			(1 + ((bWide) ? wcslen(szPin) : strlen(szPin)));
 		const DWORD iCryptLength = CRYPTPROTECTMEMORY_BLOCK_SIZE *
 			((iLength / CRYPTPROTECTMEMORY_BLOCK_SIZE) + 1);
-		VOID* pEncrypted = memcpy(calloc(1, iCryptLength), szPin, iLength);
+		VOID* pEncrypted = snewn(iCryptLength, BYTE);
+		memset(pEncrypted, 0, iCryptLength);
+		memcpy(pEncrypted, szPin, iLength);
 
 		// encrypt memory
-		CryptProtectMemory(pEncrypted, iCryptLength,
-			CRYPTPROTECTMEMORY_SAME_PROCESS);
+		if (!CryptProtectMemory(pEncrypted, iCryptLength, CRYPTPROTECTMEMORY_SAME_PROCESS))
+		{
+			SecureZeroMemory(pEncrypted, iCryptLength);
+			sfree(pEncrypted);
+			return NULL;
+		}
 
 		// allocate new item in cache and commit the change
-		CACHE_ITEM* hItem = (CACHE_ITEM*)calloc(1, sizeof(struct CACHE_ITEM));
-		hItem->szCert = _strdup(szCert);
+		CACHE_ITEM* hItem = snew(CACHE_ITEM);
+		hItem->szCert = dupstr(szCert);
 		hItem->szPin = pEncrypted;
 		hItem->iLength = iCryptLength;
 		hItem->bWide = bWide;
@@ -1898,6 +1960,12 @@ BOOL cert_registry_setting_load(LPCSTR sSetting, DWORD iDefault, CERT_SETCMD bPo
 	return iDefault;
 }
 
+static BOOL cert_registry_setting(LPCSTR sSetting, CERT_SETCMD iCommand)
+{
+	if (iCommand & (CERT_SET | CERT_UNSET)) cert_registry_setting_set(sSetting, iCommand);
+	return cert_registry_setting_load(sSetting, FALSE, iCommand);
+}
+
 VOID cert_registry_setting_set_str(LPCSTR sSetting, LPCSTR sValue)
 {
 	RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, sSetting, REG_SZ, sValue, strlen(sValue) + 1);
@@ -1919,65 +1987,49 @@ LPCSTR cert_registry_setting_load_str(LPCSTR sSetting, LPCSTR sDefault)
 
 BOOL cert_trusted_certs_only(CERT_SETCMD iCommand)
 {
-	const LPSTR sSetting = "TrustedCertsOnly";
-	if (iCommand & (CERT_SET | CERT_UNSET)) cert_registry_setting_set(sSetting, iCommand);
-	return cert_registry_setting_load(sSetting, FALSE, iCommand);
+	return cert_registry_setting("TrustedCertsOnly", iCommand);
 }
 
 BOOL cert_save_cert_list_enabled(CERT_SETCMD iCommand)
 {
-	const LPSTR sSetting = "SaveCertListEnabled";
-	if (iCommand & (CERT_SET | CERT_UNSET)) cert_registry_setting_set(sSetting, iCommand);
-	return cert_registry_setting_load(sSetting, FALSE, iCommand);
+	return cert_registry_setting("SaveCertListEnabled", iCommand);
 }
 
 BOOL cert_cache_enabled(CERT_SETCMD iCommand)
 {
-	const LPSTR sSetting = "ForcePinCaching";
-	if (iCommand & (CERT_SET | CERT_UNSET)) cert_registry_setting_set(sSetting, iCommand);
-	return cert_registry_setting_load(sSetting, FALSE, iCommand);
+	BOOL bEnabled = cert_registry_setting("ForcePinCaching", iCommand);
+	if (iCommand != CERT_ENFORCED && !bEnabled) cert_pin_clear(NULL);
+	return bEnabled;
 }
 
 BOOL cert_auth_prompting(CERT_SETCMD iCommand)
 {
-	const LPSTR sSetting = "CertAuthPrompting";
-	if (iCommand & (CERT_SET | CERT_UNSET)) cert_registry_setting_set(sSetting, iCommand);
-	return cert_registry_setting_load(sSetting, FALSE, iCommand);
+	return cert_registry_setting("CertAuthPrompting", iCommand);
 }
 
 BOOL cert_smartcard_certs_only(CERT_SETCMD iCommand)
 {
-	const LPSTR sSetting = "SmartCardLogonCertsOnly";
-	if (iCommand & (CERT_SET | CERT_UNSET)) cert_registry_setting_set(sSetting, iCommand);
-	return cert_registry_setting_load(sSetting, FALSE, iCommand);
+	return cert_registry_setting("SmartCardLogonCertsOnly", iCommand);
 }
 
 BOOL cert_ignore_expired_certs(CERT_SETCMD iCommand)
 {
-	const LPSTR sSetting = "IgnoreExpiredCerts";
-	if (iCommand & (CERT_SET | CERT_UNSET)) cert_registry_setting_set(sSetting, iCommand);
-	return cert_registry_setting_load(sSetting, FALSE, iCommand);
+	return cert_registry_setting("IgnoreExpiredCerts", iCommand);
 }
 
 BOOL cert_allow_any_cert(CERT_SETCMD iCommand)
 {
-	const LPSTR sSetting = "AllowAnyCert";
-	if (iCommand & (CERT_SET | CERT_UNSET)) cert_registry_setting_set(sSetting, iCommand);
-	return cert_registry_setting_load(sSetting, FALSE, iCommand);
+	return cert_registry_setting("AllowAnyCert", iCommand);
 }
 
 BOOL cert_auto_load_certs(CERT_SETCMD iCommand)
 {
-	const LPSTR sSetting = "AutoloadCerts";
-	if (iCommand & (CERT_SET | CERT_UNSET)) cert_registry_setting_set(sSetting, iCommand);
-	return cert_registry_setting_load(sSetting, FALSE, iCommand);
+	return cert_registry_setting("AutoloadCerts", iCommand);
 }
 
 BOOL cert_auth_x509_enabled(CERT_SETCMD iCommand)
 {
-	const LPSTR sSetting = "AuthX509";
-	if (iCommand & (CERT_SET | CERT_UNSET)) cert_registry_setting_set(sSetting, iCommand);
-	return cert_registry_setting_load(sSetting, FALSE, iCommand);
+	return cert_registry_setting("AuthX509", iCommand);
 }
 
 DWORD cert_menu_flags(BOOL(*func)(CERT_SETCMD iCommand))
