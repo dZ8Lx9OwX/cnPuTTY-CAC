@@ -8,7 +8,7 @@
 #include <wincred.h>
 #include <aclapi.h>
 #include <setupapi.h>
-#include <initguid.h>
+#include <initguid.h> 
 #include <devpkey.h>
 #include <fido/credman.h>
 
@@ -43,7 +43,7 @@ enum
 
 BOOL GrantAccessToDevice(LPCWSTR sDevicePath)
 {
-	// get device security information
+	// get device security information 
 	DEVPROPTYPE devPropType = 0;
 	WCHAR aSDDL[1024];
 	PSECURITY_DESCRIPTOR pSecurityDescriptor = &aSDDL[0];
@@ -182,7 +182,7 @@ int wmain(int iArgc, WCHAR** sArgv)
 		{
 			return __LINE__;
 		}
-
+		
 		if (iArgc == 4) sSidToModify = sArgv[2];
 	}
 
@@ -231,9 +231,9 @@ int wmain(int iArgc, WCHAR** sArgv)
 		{
 			// parse the device id to reconstruct from the fido dev path
 			CHAR sVid[9] = "", sPid[9] = "", sId[64] = "";
-			if (sscanf(fido_dev_info_path(tDeviceInfo),
+			if (sscanf(fido_dev_info_path(tDeviceInfo), 
 				"\\\\?\\hid#%8[^&]&%8[^#]#%64[^#]#{", sVid, sPid, sId) != 3) continue;
-
+		
 			// reconstruct the path to open the device handle
 			WCHAR sDevicePath[128] = L"";
 			wsprintfW(sDevicePath, L"HID\\%S&%S\\%S", _strupr(sVid), _strupr(sPid), _strupr(sId));
@@ -322,7 +322,7 @@ int wmain(int iArgc, WCHAR** sArgv)
 								continue;
 							}
 
-							// get the public key associated with this credential
+							// get the public key associated with this credential 
 							const unsigned char* aPubKeyData = fido_cred_pubkey_ptr(tCred);
 							size_t iPubKeyLen = fido_cred_pubkey_len(tCred);
 							const unsigned char* aCredId = fido_cred_id_ptr(tCred);

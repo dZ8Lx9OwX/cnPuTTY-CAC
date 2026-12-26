@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
+#include <ncrypt.h>
 
 #include "ssh.h"
 
@@ -16,30 +17,41 @@
 #pragma comment(lib,"cryptui.lib")
 #pragma comment(lib,"ncrypt.lib")
 
-// Open the certificate's private key through a CNG Key Storage Provider,
-// preferring the KSP in all cases: try the provider named in the certificate
-// first, then the Microsoft Smart Card and Software KSPs as bridges (the Smart
-// Card KSP shares container names with the legacy Base Smart Card CSP, so it can
-// service smart-card keys whose certificate still references that CSP). Returns
-// FALSE (handles left 0) when no KSP can open the key, so the caller can fall
-// back to the legacy CryptoAPI.
-static BOOL cert_capi_open_ncrypt_key(PCRYPT_KEY_PROV_INFO pProviderInfo,
+static BOOL cert_capi_ncrypt_key_matches(PCCERT_CONTEXT pCertCtx, NCRYPT_KEY_HANDLE hKey)
+{
+	DWORD iPublicKeyInfoSize = 0;
+	if (!CryptExportPublicKeyInfo(hKey, 0, X509_ASN_ENCODING, NULL, &iPublicKeyInfoSize) || iPublicKeyInfoSize == 0)
+	{
+		return FALSE;
+	}
+
+	PCERT_PUBLIC_KEY_INFO pPublicKeyInfo = (PCERT_PUBLIC_KEY_INFO)snewn(iPublicKeyInfoSize, BYTE);
+	BOOL bMatches = CryptExportPublicKeyInfo(hKey, 0, X509_ASN_ENCODING, pPublicKeyInfo, &iPublicKeyInfoSize) &&
+		CertComparePublicKeyInfo(X509_ASN_ENCODING, pPublicKeyInfo, &pCertCtx->pCertInfo->SubjectPublicKeyInfo);
+	sfree(pPublicKeyInfo);
+	return bMatches;
+}
+
+// Open the matching private key through the named KSP or Microsoft bridges.
+static BOOL cert_capi_open_ncrypt_key(PCCERT_CONTEXT pCertCtx, PCRYPT_KEY_PROV_INFO pProviderInfo,
 	NCRYPT_PROV_HANDLE* phProvider, NCRYPT_KEY_HANDLE* phKey)
 {
 	*phProvider = 0;
 	*phKey = 0;
 
-	// cert-named provider first (authoritative), then KSP bridges
 	LPCWSTR szProviders[] = {
 		pProviderInfo->pwszProvName,
 		MS_SMART_CARD_KEY_STORAGE_PROVIDER,
 		MS_KEY_STORAGE_PROVIDER
 	};
+	DWORD iOpenFlags = (pProviderInfo->dwFlags & CRYPT_MACHINE_KEYSET) ? NCRYPT_MACHINE_KEY_FLAG : 0;
+	// Normalize CNG's provider-info sentinel to NCryptOpenKey's native value.
+	DWORD iKeySpec = pProviderInfo->dwKeySpec == CERT_NCRYPT_KEY_SPEC ? 0 : pProviderInfo->dwKeySpec;
 	for (size_t iProvider = 0; iProvider < ARRAYSIZE(szProviders); iProvider++)
 	{
 		if (NCryptOpenStorageProvider(phProvider, szProviders[iProvider], 0) == ERROR_SUCCESS &&
-			NCryptOpenKey(*phProvider, phKey, pProviderInfo->pwszContainerName,
-				pProviderInfo->dwKeySpec, 0) == ERROR_SUCCESS)
+			NCryptOpenKey(*phProvider, phKey, pProviderInfo->pwszContainerName, iKeySpec, iOpenFlags) == ERROR_SUCCESS &&
+			cert_capi_ncrypt_key_matches(pCertCtx, *phKey))
 		{
 			return TRUE;
 		}
@@ -60,16 +72,9 @@ void cert_capi_load_cert(LPCSTR szCert, PCCERT_CONTEXT* ppCertCtx, HCERTSTORE* p
 		return;
 	}
 
-	// move forward in the cert string to just have the cert hash
-	LPCSTR szThumb = &szCert[IDEN_CAPI_SIZE];
-
-	// convert the sha1 string from hex to binary 
+	// convert the sha1 string from hex to binary
 	BYTE pbThumb[SHA1_BINARY_SIZE];
-	CRYPT_HASH_BLOB cryptHashBlob;
-	cryptHashBlob.cbData = SHA1_BINARY_SIZE;
-	cryptHashBlob.pbData = pbThumb;
-	if (!CryptStringToBinary(szThumb, SHA1_HEX_SIZE, CRYPT_STRING_HEXRAW, cryptHashBlob.pbData,
-		&cryptHashBlob.cbData, NULL, NULL) || cryptHashBlob.cbData != SHA1_BINARY_SIZE)
+	if (!cert_parse_sha1_selector(szCert, IDEN_CAPI, '\0', pbThumb, NULL))
 	{
 		CertCloseStore(hStore, 0);
 		return;
@@ -77,13 +82,16 @@ void cert_capi_load_cert(LPCSTR szCert, PCCERT_CONTEXT* ppCertCtx, HCERTSTORE* p
 
 	// enumerate the store looking for the certificate
 	PCCERT_CONTEXT pFindCertContext = NULL;
-	while ((pFindCertContext = CertFindCertificateInStore(hStore, PKCS_7_ASN_ENCODING | X509_ASN_ENCODING,
-		0, CERT_FIND_SHA1_HASH, &cryptHashBlob, pFindCertContext)) != NULL)
+	while ((pFindCertContext = CertEnumCertificatesInStore(
+		hStore, pFindCertContext)) != NULL)
 	{
-		// we found a matching cert, return a copy of it 
-		*phStore = hStore;
-		*ppCertCtx = pFindCertContext;
-		return;
+		if (cert_context_matches_sha1(pFindCertContext, pbThumb))
+		{
+			// we found a matching cert, return its context and owning store
+			*phStore = hStore;
+			*ppCertCtx = pFindCertContext;
+			return;
+		}
 	}
 
 	// cleanup
@@ -95,7 +103,8 @@ BOOL cert_capi_test_hash(LPCSTR szCert, DWORD iHashRequest)
 	// use flags to determine requested signature hash algorithm
 	DWORD iHashAlg;
 	LPCWSTR sHashAlgId;
-	(void)cert_resolve_hash_alg(NULL, 0, NULL, iHashRequest, NULL, &iHashAlg, &sHashAlgId);
+	if (!cert_hash_alg(NULL, iHashRequest, &iHashAlg, &sHashAlgId))
+		return FALSE;
 
 	// get a handle to the certificate
 	HCERTSTORE hCertStore = NULL;
@@ -122,7 +131,7 @@ BOOL cert_capi_test_hash(LPCSTR szCert, DWORD iHashRequest)
 		NCRYPT_PROV_HANDLE hNCryptProv = 0;
 		NCRYPT_KEY_HANDLE hNCryptKey = 0;
 
-		if (cert_capi_open_ncrypt_key(pProviderInfo, &hNCryptProv, &hNCryptKey))
+		if (cert_capi_open_ncrypt_key(pCertCtx, pProviderInfo, &hNCryptProv, &hNCryptKey))
 		{
 			// key is serviced through cng; report whether cng supports the hash
 			BCRYPT_ALG_HANDLE hAlg = NULL;
@@ -141,8 +150,8 @@ BOOL cert_capi_test_hash(LPCSTR szCert, DWORD iHashRequest)
 
 		// cleanup crypto structures and intermediate signing data
 		if (hCryptProv != 0) CryptReleaseContext(hCryptProv, 0);
-		if (hNCryptProv != 0) NCryptFreeObject(hNCryptProv);
 		if (hNCryptKey != 0) NCryptFreeObject(hNCryptKey);
+		if (hNCryptProv != 0) NCryptFreeObject(hNCryptProv);
 	}
 
 	// cleanup certificate handles and return
@@ -157,7 +166,8 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 	// use flags to determine requested signature hash algorithm
 	DWORD iHashAlg;
 	LPCWSTR sHashAlgId;
-	(void)cert_resolve_hash_alg(NULL, 0, sHashAlgName, 0, NULL, &iHashAlg, &sHashAlgId);
+	if (!cert_hash_alg(sHashAlgName, 0, &iHashAlg, &sHashAlgId))
+		return NULL;
 
 	// get a handle to the certificate
 	HCERTSTORE hCertStore = NULL;
@@ -185,7 +195,7 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 		NCRYPT_KEY_HANDLE hNCryptKey = 0;
 		NCRYPT_PROV_HANDLE hNCryptProv = 0;
 
-		if (cert_capi_open_ncrypt_key(pProviderInfo, &hNCryptProv, &hNCryptKey))
+		if (cert_capi_open_ncrypt_key(pCertCtx, pProviderInfo, &hNCryptProv, &hNCryptKey))
 		{
 			// set pin prompt
 			WCHAR* szPin = NULL;
@@ -200,9 +210,7 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 			DWORD iPadFlag = 0;
 			BCRYPT_PKCS1_PADDING_INFO tInfo = { 0 };
 			PVOID pPadInfo = NULL;
-			if (strcmp(userkey->key->vt->ssh_id, "ssh-rsa") == 0 ||
-				strcmp(userkey->key->vt->ssh_id, "x509v3-ssh-rsa") == 0 ||
-				strcmp(userkey->key->vt->ssh_id, "x509v3-rsa2048-sha256") == 0)
+			if (cert_keyalg_is_rsa(userkey->key->vt))
 			{
 				tInfo.pszAlgId = sHashAlgId;
 				iPadFlag = BCRYPT_PAD_PKCS1;
@@ -270,8 +278,8 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 
 		// cleanup crypto structures and intermediate signing data
 		if (hCryptProv != 0) CryptReleaseContext(hCryptProv, 0);
-		if (hNCryptProv != 0) NCryptFreeObject(hNCryptProv);
 		if (hNCryptKey != 0) NCryptFreeObject(hNCryptKey);
+		if (hNCryptProv != 0) NCryptFreeObject(hNCryptProv);
 		if (pSig != NULL) sfree(pSig);
 	}
 
@@ -307,7 +315,7 @@ BOOL cert_capi_delete_key(LPCSTR szCert)
 		NCRYPT_KEY_HANDLE hNCryptKey = 0;
 		NCRYPT_PROV_HANDLE hNCryptProv = 0;
 
-		if (cert_capi_open_ncrypt_key(pProviderInfo, &hNCryptProv, &hNCryptKey))
+		if (cert_capi_open_ncrypt_key(pCertCtx, pProviderInfo, &hNCryptProv, &hNCryptKey))
 		{
 			bSuccess = NCryptDeleteKey(hNCryptKey, 0) == ERROR_SUCCESS;
 			if (bSuccess) hNCryptKey = 0;
@@ -321,8 +329,8 @@ BOOL cert_capi_delete_key(LPCSTR szCert)
 
 		// cleanup crypto structures and intermediate signing data
 		if (hCryptProv != 0) CryptReleaseContext(hCryptProv, 0);
-		if (hNCryptProv != 0) NCryptFreeObject(hNCryptProv);
 		if (hNCryptKey != 0) NCryptFreeObject(hNCryptKey);
+		if (hNCryptProv != 0) NCryptFreeObject(hNCryptProv);
 	}
 
 	// cleanup certificate handles and return

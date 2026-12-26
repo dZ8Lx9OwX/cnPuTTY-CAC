@@ -976,9 +976,9 @@ void fido_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 		{
 			CertFreeCertificateContext(pCert);
 			CertCloseStore(hCertStore, 0);
-			if (MessageBoxW(NULL, L"具有此名称的FIDO密钥似乎已经存在。" \
-				L"PuTTY CAC 可能无法确定要使用哪个密钥。你确定要继续吗？？",
-				L"检测到重复的FIDO密钥", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES)
+			if (MessageBoxW(NULL, L"具有此名称的FIDO键似乎已经存在。" \
+				L"PuTTY CAC可能无法确定要使用哪个密钥。是否确实要继续？？",
+				L"检测到FIDO重复密钥", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES)
 			{
 				sfree(szDisplayName);
 				sfree(szAppId);
@@ -991,7 +991,10 @@ void fido_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 		int bVerificationRequired = (dlg_radiobutton_get(fidod->fido_verification_radio, dlg) == 1);
 
 		// attempt to create key
-		if (fido_create_key(szAlgId, szDisplayName, szAppId, bResidentKey, bVerificationRequired))
+		cert_set_busy_cursor(dlg->hwnd, TRUE);
+		BOOL bCreated = fido_create_key(szAlgId, szDisplayName, szAppId, bResidentKey, bVerificationRequired);
+		cert_set_busy_cursor(dlg->hwnd, FALSE);
+		if (bCreated)
 		{
 			// alert user of success and ask about assignment
 			if (MessageBoxW(NULL, L"FIDO密钥创建成功，并且已添加到FIDO缓存中。" \
@@ -1129,7 +1132,9 @@ void capi_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 		}
 
         // attempt to create certificate
+        cert_set_busy_cursor(dlg->hwnd, TRUE);
         char* szCert = cert_capi_create_key(szAlgId, szSubjectName, bHardwareToken);
+        cert_set_busy_cursor(dlg->hwnd, FALSE);
         if (szCert != NULL)
         {
             if (MessageBoxW(NULL, L"已成功创建证书。" \
@@ -3506,6 +3511,34 @@ void setup_config_box(struct controlbox *b, bool midsession,
 				NO_SHORTCUT, HELPCTX(no_help), capi_event_handler, P(capid));
 			capid->capi_create_key_button->column = 2;
 
+			// selection for capi filter
+			s = ctrl_getset(b, "连接/SSH/证书/CAPI工具", "filter_params", "证书选择筛选器：");
+			ctrl_columns(s, 3, 45, 10, 45);
+
+			ctrl_text(s, "使用选项用来筛选PuTTY和Pageant证书" \
+				"选择对话框中显示的证书", HELPCTX(no_help));
+
+            if (!cert_trusted_certs_only(CERT_ENFORCED))
+            {
+                capid->capi_trusted_certs_checkbox = ctrl_checkbox(s, "仅受信任的",
+                    NO_SHORTCUT, HELPCTX(no_help), capi_event_handler, P(capid));
+                capid->capi_trusted_certs_checkbox->column = 0;
+            }
+
+            if (!cert_smartcard_certs_only(CERT_ENFORCED))
+            {
+                capid->capi_smartcard_only_checkbox = ctrl_checkbox(s, "仅智能卡",
+                    NO_SHORTCUT, HELPCTX(no_help), capi_event_handler, P(capid));
+                capid->capi_smartcard_only_checkbox->column = 0;
+            }
+
+            if (!cert_ignore_expired_certs(CERT_ENFORCED))
+            {
+                capid->capi_no_expired_checkbox = ctrl_checkbox(s, "未过期的",
+                    NO_SHORTCUT, HELPCTX(no_help), capi_event_handler, P(capid));
+                capid->capi_no_expired_checkbox->column = 2;
+            }
+
 			// selection for other options filter
 			s = ctrl_getset(b, "连接/SSH/证书/CAPI工具", "other_params", "其它选项：");
 			ctrl_columns(s, 3, 45, 10, 45);
@@ -3518,45 +3551,21 @@ void setup_config_box(struct controlbox *b, bool midsession,
 				NO_SHORTCUT, HELPCTX(no_help), capi_event_handler, P(capid));
 			capid->capi_delete_key_button->column = 2;
 
-			// The Connection/SSH/Certificate/Miscellaneous panel.
-			ctrl_settitle(b, "连接/SSH/证书/杂项",
-				"各种证书选项");
-			s = ctrl_getset(b, "连接/SSH/证书/杂项", "x509_options", "X.509v3 选项：");
+			/*
+			 * The Connection/SSH/Certificate/X509 Options panel.
+			 */
+			ctrl_settitle(b, "连接/SSH/证书/X509选项",
+				"控制X.509v3证书认证的选项");
+			s = ctrl_getset(b, "连接/SSH/证书/X509选项",
+				"x509_options", "X.509v3选项");
 			if (!cert_auth_x509_enabled(CERT_ENFORCED))
 			{
-				ctrl_checkbox(s, "尝试 X.509v3 证书认证",
+				ctrl_checkbox(s, "尝试X.509v3证书认证",
 					NO_SHORTCUT, HELPCTX(no_help), cert_x509_event_handler, P(NULL));
 			}
-			ctrl_text(s, "注意：这是一个全局设置(与 Pageant 共享)，不是每个会话单独的设置。" \
-				"大多数 SSH 服务器和设备不支持按照 X.509v3(RFC 6187) 认证。", HELPCTX(no_help));
-
-			// certificate selection filters (shared by PuTTY and Pageant)
-			s = ctrl_getset(b, "连接/SSH/证书/杂项", "filter_params", "证书选择筛选器：");
-			ctrl_columns(s, 3, 45, 10, 45);
-
-			ctrl_text(s, "使用选项用来筛选PuTTY和Pageant证书" \
-				"选择对话框中显示的证书", HELPCTX(no_help));
-
-			if (!cert_trusted_certs_only(CERT_ENFORCED))
-			{
-				capid->capi_trusted_certs_checkbox = ctrl_checkbox(s, "仅受信任的",
-					NO_SHORTCUT, HELPCTX(no_help), capi_event_handler, P(capid));
-				capid->capi_trusted_certs_checkbox->column = 0;
-			}
-
-			if (!cert_smartcard_certs_only(CERT_ENFORCED))
-			{
-				capid->capi_smartcard_only_checkbox = ctrl_checkbox(s, "仅智能卡",
-					NO_SHORTCUT, HELPCTX(no_help), capi_event_handler, P(capid));
-				capid->capi_smartcard_only_checkbox->column = 0;
-			}
-
-			if (!cert_ignore_expired_certs(CERT_ENFORCED))
-			{
-				capid->capi_no_expired_checkbox = ctrl_checkbox(s, "未过期的",
-					NO_SHORTCUT, HELPCTX(no_help), capi_event_handler, P(capid));
-				capid->capi_no_expired_checkbox->column = 2;
-			}
+			ctrl_text(s, "注意：X.509v3证书认证还处于实验阶段。这是一个" \
+				"全局设置(与 Pageant 共享),而不是每个会话单独设置。" \
+				"大多数SSH服务器和设备不支持RFC 6187中规定的X.509v3认证。", HELPCTX(no_help));
 
 			/*
 			 * The Portable panel (root level).

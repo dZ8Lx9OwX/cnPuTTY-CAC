@@ -19,7 +19,12 @@ param(
     [switch]$UseSmartCard,
     [string]$SmartCardProvider = 'Microsoft Smart Card Key Storage Provider',
     [string]$Pkcs11Library,
-    [string]$Pkcs11Pin = '1234'
+    [string]$Pkcs11Pin = '1234',
+    [string]$TectiaHost,
+    [string]$TectiaUser,
+    [ValidateRange(1024, 65532)]
+    [int]$TectiaBasePort = 2230,
+    [string[]]$TectiaHostKey
 )
 
 Set-StrictMode -Version Latest
@@ -52,8 +57,11 @@ $CngProvider = 'Microsoft Software Key Storage Provider'
 $LegacyEnhancedProvider = 'Microsoft Enhanced RSA and AES Cryptographic Provider'
 $LegacyOldProvider = 'Microsoft Enhanced Cryptographic Provider v1.0'
 $ClientAuthEku = '1.3.6.1.5.5.7.3.2'
+$SecureShellClientEku = '1.3.6.1.5.5.7.3.21'
 $ServerAuthEku = '1.3.6.1.5.5.7.3.1'
 $SmartCardLogonEku = '1.3.6.1.4.1.311.20.2.2'
+$TectiaCaSubject = 'CN=PuTTYCAC Tectia Test Root'
+$TectiaCaFriendlyName = 'PuTTYCAC Tectia Test Root'
 
 # Add test result entry to the results collection and write to host
 function Add-Result([string]$Name, [string]$Status, [string]$Detail, [hashtable]$Data = @{}) {
@@ -284,6 +292,355 @@ function New-TestCertificate([string]$CaseName, [string]$Provider, [string]$KeyA
     return $Cert
 }
 
+# Create a leaf/intermediate/root hierarchy for RFC 6187 chain encoding tests.
+function New-ChainedTestCertificate {
+    $Suffix = [Guid]::NewGuid().ToString('N')
+    $Common = @{
+        Type              = 'Custom'
+        CertStoreLocation = 'Cert:\CurrentUser\My'
+        KeyAlgorithm      = 'RSA'
+        KeyLength         = 2048
+        Provider          = $CngProvider
+        HashAlgorithm     = 'SHA256'
+    }
+
+    $Root = New-SelfSignedCertificate @Common `
+        -Subject "CN=PuTTYCAC Chain Root $Suffix" `
+        -KeyUsage CertSign, CRLSign `
+        -TextExtension @('2.5.29.19={critical}{text}ca=true&pathlength=1') `
+        -NotAfter (Get-Date).AddDays(30)
+    $script:State.CreatedThumbprints.Add($Root.Thumbprint) | Out-Null
+
+    $Intermediate = New-SelfSignedCertificate @Common -Signer $Root `
+        -Subject "CN=PuTTYCAC Chain Intermediate $Suffix" `
+        -KeyUsage CertSign, CRLSign `
+        -TextExtension @('2.5.29.19={critical}{text}ca=true&pathlength=0') `
+        -NotAfter (Get-Date).AddDays(29)
+    $script:State.CreatedThumbprints.Add($Intermediate.Thumbprint) | Out-Null
+
+    $Leaf = New-SelfSignedCertificate @Common -Signer $Intermediate `
+        -Subject "CN=PuTTYCAC Chain Leaf $Suffix" `
+        -KeyUsage DigitalSignature `
+        -TextExtension @(
+            '2.5.29.19={critical}{text}ca=false',
+            "2.5.29.37={text}$ClientAuthEku"
+        ) `
+        -NotAfter (Get-Date).AddDays(28)
+    $script:State.CreatedThumbprints.Add($Leaf.Thumbprint) | Out-Null
+
+    $EcdsaLeaves = [List[object]]::new()
+    foreach ($Bits in @(256, 384, 521)) {
+        $EcdsaLeaf = New-SelfSignedCertificate `
+            -Type Custom `
+            -CertStoreLocation 'Cert:\CurrentUser\My' `
+            -Signer $Intermediate `
+            -Subject "CN=PuTTYCAC ECDSA P$Bits Chain Leaf $Suffix" `
+            -Provider $CngProvider `
+            -KeyAlgorithm "ECDSA_nistP$Bits" `
+            -CurveExport CurveName `
+            -HashAlgorithm 'SHA256' `
+            -KeyUsage DigitalSignature `
+            -TextExtension @(
+                '2.5.29.19={critical}{text}ca=false',
+                "2.5.29.37={text}$ClientAuthEku"
+            ) `
+            -NotAfter (Get-Date).AddDays(28)
+        $script:State.CreatedThumbprints.Add($EcdsaLeaf.Thumbprint) | Out-Null
+        $EcdsaLeaves.Add([PSCustomObject]@{
+                Name    = "ECDSA-P$Bits-CHAIN"
+                CertId  = "CAPI:$($EcdsaLeaf.Thumbprint.ToLowerInvariant())"
+                Cert    = $EcdsaLeaf
+                KeyType = 'ECDSA'
+                Bits    = $Bits
+            }) | Out-Null
+    }
+
+    if ($TrustTestRoots) {
+        Add-ToCurrentUserRootStore -Certificate $Root
+        $script:State.TrustedThumbprints.Add($Root.Thumbprint) | Out-Null
+    }
+
+    return [PSCustomObject]@{
+        Name         = 'RFC6187-CHAIN'
+        CertId       = "CAPI:$($Leaf.Thumbprint.ToLowerInvariant())"
+        Leaf         = $Leaf
+        Intermediate = $Intermediate
+        Root         = $Root
+        EcdsaLeaves  = $EcdsaLeaves.ToArray()
+    }
+}
+
+# Create a short-lived client certificate issued by a Tectia test CA.
+function New-TectiaClientCertificate(
+    [X509Certificate2]$Signer,
+    [string]$Name,
+    [string]$Account,
+    [string]$KeyAlgorithm,
+    [int]$KeyLength
+) {
+    $Now = Get-Date
+    $CertificateArguments = @{
+        Type              = 'Custom'
+        CertStoreLocation = 'Cert:\CurrentUser\My'
+        Signer            = $Signer
+        Subject           = "CN=$Account"
+        FriendlyName      = "PuTTYCAC Tectia Test $Name"
+        Provider          = $CngProvider
+        KeyAlgorithm      = $KeyAlgorithm
+        HashAlgorithm     = 'SHA256'
+        KeyUsage          = 'DigitalSignature'
+        KeyUsageProperty  = 'Sign'
+        TextExtension     = @(
+            '2.5.29.19={critical}{text}ca=false',
+            "2.5.29.37={text}$ClientAuthEku"
+        )
+        NotBefore         = $Now.AddMinutes(-5)
+        NotAfter          = $Now.AddDays(1)
+    }
+
+    if ($KeyAlgorithm -eq 'RSA') {
+        $CertificateArguments.KeyLength = $KeyLength
+    }
+    else {
+        $CertificateArguments.CurveExport = 'CurveName'
+    }
+
+    $Certificate = New-SelfSignedCertificate @CertificateArguments
+    $script:State.CreatedThumbprints.Add($Certificate.Thumbprint) | Out-Null
+    return $Certificate
+}
+
+# Discover the fingerprint reported by a loopback Tectia listener without caching or accepting it.
+function Get-TectiaHostKeys([string]$Server, [int]$ServerPort) {
+    if ($Server -notin @('127.0.0.1', 'localhost', '::1', '[::1]')) {
+        throw 'TectiaHostKey is required for a non-loopback Tectia host.'
+    }
+
+    $InvalidHostKey = 'SHA256:' + [Convert]::ToBase64String([byte[]]::new(32)).TrimEnd('=')
+    $Arguments = @(
+        '-batch', '-ssh', '-P', $ServerPort.ToString(),
+        '-hostkey', $InvalidHostKey,
+        $Server, 'exit'
+    )
+    $Result = Invoke-Native -FilePath $script:Paths.Plink -ArgumentList $Arguments -IgnoreExitCode
+    $Output = "$($Result.StdOut)`n$($Result.StdErr)"
+    $Fingerprints = @(
+        [regex]::Matches($Output, 'SHA256:[A-Za-z0-9+/]{43}=?') |
+            ForEach-Object Value |
+            Where-Object { $_ -ne $InvalidHostKey } |
+            Select-Object -Unique
+    )
+
+    if ($Fingerprints.Count -eq 0) {
+        throw "Unable to discover the Tectia host key on ${Server}:$ServerPort. Exit=$($Result.ExitCode) $Output"
+    }
+
+    return $Fingerprints
+}
+
+# Exercise PuTTY-CAC X.509 authentication against the optional live Tectia target.
+function Test-TectiaInteroperability(
+    [string]$Server,
+    [string]$Account,
+    [int]$BasePort,
+    [string[]]$ConfiguredHostKeys
+) {
+    $Now = Get-Date
+    $Root = Get-ChildItem Cert:\CurrentUser\My |
+        Where-Object {
+            $BasicConstraints = $_.Extensions |
+                Where-Object { $_.Oid -and $_.Oid.Value -eq '2.5.29.19' } |
+                Select-Object -First 1
+            $_.Subject -eq $TectiaCaSubject -and
+            $_.FriendlyName -eq $TectiaCaFriendlyName -and
+            $_.HasPrivateKey -and
+            $_.NotBefore -le $Now -and
+            $_.NotAfter -gt $Now.AddDays(1) -and
+            $BasicConstraints -and
+            ([X509BasicConstraintsExtension]$BasicConstraints).CertificateAuthority
+        } |
+        Sort-Object NotAfter -Descending |
+        Select-Object -First 1
+    if (-not $Root) {
+        throw 'The PuTTYCAC Tectia test root was not found. Run Initialize-TectiaTestServer.ps1 first.'
+    }
+
+    $Definitions = @(
+        [PSCustomObject]@{
+            Name = 'RSA-SHA256'; Algorithm = 'x509v3-rsa2048-sha256'; KeyAlgorithm = 'RSA'; Bits = 2048; Offset = 0
+        }
+        [PSCustomObject]@{
+            Name = 'ECDSA-P256'; Algorithm = 'x509v3-ecdsa-sha2-nistp256'; KeyAlgorithm = 'ECDSA_nistP256';
+            Bits = 256; Offset = 1
+        }
+        [PSCustomObject]@{
+            Name = 'ECDSA-P384'; Algorithm = 'x509v3-ecdsa-sha2-nistp384'; KeyAlgorithm = 'ECDSA_nistP384';
+            Bits = 384; Offset = 2
+        }
+        [PSCustomObject]@{
+            Name = 'ECDSA-P521'; Algorithm = 'x509v3-ecdsa-sha2-nistp521'; KeyAlgorithm = 'ECDSA_nistP521';
+            Bits = 521; Offset = 3
+        }
+    )
+    $Cases = [List[object]]::new()
+    foreach ($Definition in $Definitions) {
+        $Certificate = New-TectiaClientCertificate -Signer $Root -Name $Definition.Name -Account $Account `
+            -KeyAlgorithm $Definition.KeyAlgorithm -KeyLength $Definition.Bits
+        $Cases.Add([PSCustomObject]@{
+                Name      = $Definition.Name
+                Algorithm = $Definition.Algorithm
+                Port      = $BasePort + $Definition.Offset
+                CertId    = "CAPI:$($Certificate.Thumbprint.ToLowerInvariant())"
+            }) | Out-Null
+    }
+
+    $UntrustedRoot = New-SelfSignedCertificate `
+        -Type Custom `
+        -CertStoreLocation 'Cert:\CurrentUser\My' `
+        -Subject "CN=PuTTYCAC Tectia Untrusted Root $([Guid]::NewGuid().ToString('N'))" `
+        -FriendlyName 'PuTTYCAC Tectia Untrusted Test Root' `
+        -Provider $CngProvider `
+        -KeyAlgorithm RSA `
+        -KeyLength 2048 `
+        -HashAlgorithm SHA256 `
+        -KeyUsage CertSign, CRLSign `
+        -TextExtension @('2.5.29.19={critical}{text}ca=true&pathlength=0') `
+        -NotBefore $Now.AddMinutes(-5) `
+        -NotAfter $Now.AddDays(1)
+    $script:State.CreatedThumbprints.Add($UntrustedRoot.Thumbprint) | Out-Null
+    $UntrustedCertificate = New-TectiaClientCertificate -Signer $UntrustedRoot -Name 'UNTRUSTED' `
+        -Account $Account -KeyAlgorithm 'RSA' -KeyLength 2048
+
+    $HostKeys = @($ConfiguredHostKeys | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($HostKeys.Count -eq 0) {
+        $HostKeys = @(Get-TectiaHostKeys -Server $Server -ServerPort $BasePort)
+        Add-Result -Name 'TECTIA-HOSTKEY' -Status 'Pass' `
+            -Detail "Discovered the loopback Tectia host key without caching it: $($HostKeys -join ', ')"
+    }
+
+    $RegistryPath = 'HKCU:\Software\SimonTatham\PuTTY'
+    $PreviousAuthX509 = Get-RegistryDword -Path $RegistryPath -Name 'AuthX509'
+    New-Item -Path $RegistryPath -Force | Out-Null
+    New-ItemProperty -LiteralPath $RegistryPath -Name 'AuthX509' -PropertyType DWord -Value 1 -Force | Out-Null
+
+    try {
+        $ExpectedAccount = $Account
+        if ($ExpectedAccount.Contains('\')) { $ExpectedAccount = ($ExpectedAccount -split '\\')[-1] }
+        elseif ($ExpectedAccount.Contains('@')) { $ExpectedAccount = ($ExpectedAccount -split '@')[0] }
+        $ExpectedIdentity = "(?i)(^|\\)$([regex]::Escape($ExpectedAccount))$"
+
+        foreach ($Case in $Cases) {
+            $Arguments = @('-batch', '-ssh', '-P', $Case.Port.ToString(), '-l', $Account) +
+                ($HostKeys | ForEach-Object { @('-hostkey', $_) }) +
+                @('-i', $Case.CertId, $Server, 'whoami')
+            $Result = Invoke-Native -FilePath $script:Paths.Plink -ArgumentList $Arguments -IgnoreExitCode
+            if ($Result.ExitCode -ne 0) {
+                throw "Tectia $($Case.Algorithm) authentication failed. $($Result.StdOut)`n$($Result.StdErr)"
+            }
+
+            $ReportedIdentities = @($Result.StdOut -split "`r?`n" | ForEach-Object Trim |
+                Where-Object { $_ -match $ExpectedIdentity })
+            if ($ReportedIdentities.Count -eq 0) {
+                throw "Tectia returned unexpected whoami output for $Account`: $($Result.StdOut)"
+            }
+
+            Add-Result -Name "TECTIA-X509-$($Case.Name)" -Status 'Pass' `
+                -Detail "Authenticated on port $($Case.Port) using only $($Case.Algorithm)."
+        }
+
+        $NegativeCase = $Cases | Where-Object Algorithm -eq 'x509v3-rsa2048-sha256' | Select-Object -First 1
+        $Arguments = @('-batch', '-ssh', '-P', $NegativeCase.Port.ToString(), '-l', $Account) +
+            ($HostKeys | ForEach-Object { @('-hostkey', $_) }) +
+            @('-i', "CAPI:$($UntrustedCertificate.Thumbprint.ToLowerInvariant())", $Server, 'whoami')
+        $Result = Invoke-Native -FilePath $script:Paths.Plink -ArgumentList $Arguments -IgnoreExitCode
+        if ($Result.ExitCode -eq 0) {
+            throw 'Tectia unexpectedly accepted a username-matching certificate from an untrusted issuer.'
+        }
+
+        $FailureText = "$($Result.StdOut)`n$($Result.StdErr)"
+        if ($FailureText -notmatch '(?i)(authenticat|refused our key|public[ -]?key)') {
+            throw "The Tectia negative control failed for a reason unrelated to authentication: $FailureText"
+        }
+        Add-Result -Name 'TECTIA-X509-UNTRUSTED-REJECTED' -Status 'Pass' `
+            -Detail 'Tectia rejected a username-matching certificate outside its configured CA hierarchy.'
+    }
+    finally {
+        if ($null -eq $PreviousAuthX509) {
+            Remove-ItemProperty -LiteralPath $RegistryPath -Name 'AuthX509' -Force -ErrorAction SilentlyContinue
+        }
+        else {
+            New-ItemProperty -LiteralPath $RegistryPath -Name 'AuthX509' -PropertyType DWord `
+                -Value $PreviousAuthX509 -Force | Out-Null
+        }
+    }
+}
+
+# Write a certificate in the PEM form expected by PKIX-SSH's X.509 trust store.
+function Write-CertificatePem([X509Certificate2]$Certificate, [string]$Path) {
+    $Base64 = [Convert]::ToBase64String($Certificate.RawData)
+    $Body = [List[string]]::new()
+    for ($Offset = 0; $Offset -lt $Base64.Length; $Offset += 64) {
+        $Body.Add($Base64.Substring($Offset, [Math]::Min(64, $Base64.Length - $Offset))) | Out-Null
+    }
+
+    $Pem = (@('-----BEGIN CERTIFICATE-----') + $Body.ToArray() +
+        @('-----END CERTIFICATE-----')) -join "`n"
+    [File]::WriteAllText($Path, "$Pem`n", [UTF8Encoding]::new($false))
+}
+
+function Set-PkixSelfIssuedPolicy([bool]$Allow) {
+    $DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+    if (-not $DockerCmd) { throw 'Docker is unavailable while setting PKIX-SSH certificate policy.' }
+
+    $Value = $Allow ? 'yes' : 'no'
+    $Cmd = "sed -i '/^KeyAllowSelfIssued/d' /etc/pkixssh/sshd_config && printf '%s\n' 'KeyAllowSelfIssued $Value' >> /etc/pkixssh/sshd_config"
+    Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+        'exec', $PkixContainerName, 'sh', '-c', $Cmd
+    ) | Out-Null
+    Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+        'exec', $PkixContainerName, '/opt/pkixssh/sbin/sshd', '-t',
+        '-f', '/etc/pkixssh/sshd_config'
+    ) | Out-Null
+    Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+        'kill', '-s', 'HUP', $PkixContainerName
+    ) | Out-Null
+    Start-Sleep -Milliseconds 100
+}
+
+# Give the isolated PKIX-SSH server only the root trust anchor. The intermediate
+# deliberately remains client-side so chain authentication depends on RFC 6187
+# transmitting it with the leaf certificate.
+function Install-PkixChainTrust([object]$ChainCase) {
+    if (-not $ChainCase) { return }
+
+    $DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+    if (-not $DockerCmd) { throw 'Docker is unavailable while installing the chain trust anchor.' }
+
+    $PemPath = Join-Path $script:Paths.Run 'rfc6187-chain-root.pem'
+    $ContainerPemPath = '/etc/pkixssh/puttycac-chain-root.pem'
+    Write-CertificatePem -Certificate $ChainCase.Root -Path $PemPath
+    Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+        'cp', $PemPath, "${PkixContainerName}:$ContainerPemPath"
+    ) | Out-Null
+
+    $Cmd = "sed -i '/^CACertificateFile/d' /etc/pkixssh/sshd_config && printf '%s\n' 'CACertificateFile $ContainerPemPath' >> /etc/pkixssh/sshd_config"
+    Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+        'exec', $PkixContainerName, 'sh', '-c', $Cmd
+    ) | Out-Null
+    Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+        'exec', $PkixContainerName, '/opt/pkixssh/sbin/sshd', '-t',
+        '-f', '/etc/pkixssh/sshd_config'
+    ) | Out-Null
+    Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+        'kill', '-s', 'HUP', $PkixContainerName
+    ) | Out-Null
+    Start-Sleep -Milliseconds 100
+
+    $script:Paths.PkixChainRoot = $PemPath
+    Add-Result -Name 'PKIX-SSH-CHAIN-TRUST' -Status 'Pass' -Detail `
+        'Configured the server with only the self-signed chain root; the intermediate remains client-side.'
+}
+
 # Locate pkcs11-tool (OpenSC) in PATH or common install locations
 function Find-Pkcs11Tool {
     $Cmd = Get-Command 'pkcs11-tool' -ErrorAction SilentlyContinue
@@ -440,14 +797,14 @@ function Get-X509v3SshRsaKeyLine([X509Certificate2]$Certificate) {
     $RawCert = $Certificate.RawData
     $Stream = [MemoryStream]::new()
     $Writer = [BinaryWriter]::new($Stream)
-    
+
     $WriteUInt32BE = {
         param($val)
         $bytes = [BitConverter]::GetBytes([uint32]$val)
         if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($bytes) }
         $Writer.Write($bytes)
     }
-    
+
     $AlgBytes = [Encoding]::ASCII.GetBytes("x509v3-ssh-rsa")
     $WriteUInt32BE.Invoke($AlgBytes.Length)
     $Writer.Write($AlgBytes)
@@ -456,7 +813,7 @@ function Get-X509v3SshRsaKeyLine([X509Certificate2]$Certificate) {
     $Writer.Write($RawCert)
     $WriteUInt32BE.Invoke(0) # OCSP response count (0)
     $Writer.Flush()
-    
+
     $Blob = $Stream.ToArray()
     $Base64 = [Convert]::ToBase64String($Blob)
     return "x509v3-ssh-rsa $Base64"
@@ -467,14 +824,14 @@ function Get-X509v3Rsa2048Sha256KeyLine([X509Certificate2]$Certificate) {
     $RawCert = $Certificate.RawData
     $Stream = [MemoryStream]::new()
     $Writer = [BinaryWriter]::new($Stream)
-    
+
     $WriteUInt32BE = {
         param($val)
         $bytes = [BitConverter]::GetBytes([uint32]$val)
         if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($bytes) }
         $Writer.Write($bytes)
     }
-    
+
     $AlgBytes = [Encoding]::ASCII.GetBytes("x509v3-rsa2048-sha256")
     $WriteUInt32BE.Invoke($AlgBytes.Length)
     $Writer.Write($AlgBytes)
@@ -483,7 +840,7 @@ function Get-X509v3Rsa2048Sha256KeyLine([X509Certificate2]$Certificate) {
     $Writer.Write($RawCert)
     $WriteUInt32BE.Invoke(0) # OCSP response count (0)
     $Writer.Flush()
-    
+
     $Blob = $Stream.ToArray()
     $Base64 = [Convert]::ToBase64String($Blob)
     return "x509v3-rsa2048-sha256 $Base64"
@@ -508,14 +865,14 @@ function Get-X509v3EcdsaKeyLine([X509Certificate2]$Certificate, [string]$CurveAl
     $RawCert = $Certificate.RawData
     $Stream = [System.IO.MemoryStream]::new()
     $Writer = [System.IO.BinaryWriter]::new($Stream)
-    
+
     $WriteUInt32BE = {
         param($val)
         $bytes = [BitConverter]::GetBytes([uint32]$val)
         if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($bytes) }
         $Writer.Write($bytes)
     }
-    
+
     $AlgBytes = [System.Text.Encoding]::ASCII.GetBytes($CurveAlg)
     $WriteUInt32BE.Invoke($AlgBytes.Length)
     $Writer.Write($AlgBytes)
@@ -524,7 +881,7 @@ function Get-X509v3EcdsaKeyLine([X509Certificate2]$Certificate, [string]$CurveAl
     $Writer.Write($RawCert)
     $WriteUInt32BE.Invoke(0) # OCSP response count (0)
     $Writer.Flush()
-    
+
     $Blob = $Stream.ToArray()
     $Base64 = [Convert]::ToBase64String($Blob)
     return "$CurveAlg $Base64"
@@ -611,6 +968,31 @@ function New-TestMatrix {
                 Add-Result -Name $Case -Status 'Skip' -Detail $_.Exception.Message
             }
         }
+    }
+
+    # RFC 6187 defines a dedicated Secure Shell Client EKU. A certificate
+    # containing only that EKU must be eligible anywhere clientAuth is.
+    try {
+        $Case = 'RSA-2048-SSH-EKU'
+        $Cert = New-TestCertificate -CaseName $Case -Provider $CngProvider `
+            -KeyAlgorithm 'RSA' -KeyLength 2048 `
+            -EnhancedKeyUsage @($SecureShellClientEku) `
+            -NotAfter (Get-Date).AddDays(30) -TrustRoot:$TrustTestRoots
+
+        $Matrix.Add([PSCustomObject]@{
+                Name          = $Case
+                Cert          = $Cert
+                CertId        = "CAPI:$($Cert.Thumbprint.ToLowerInvariant())"
+                KeyType       = 'RSA'
+                Provider      = $CngProvider
+                Bits          = 2048
+                AuthorizedKey = (Get-OpenSshKeyLine -Certificate $Cert)
+            }) | Out-Null
+        Add-Result -Name $Case -Status 'Pass' -Detail `
+            'Created RFC 6187 Secure Shell Client EKU certificate.'
+    }
+    catch {
+        Add-Result -Name 'RSA-2048-SSH-EKU' -Status 'Skip' -Detail $_.Exception.Message
     }
 
     # Create ECDSA test certificates for various curves
@@ -714,18 +1096,35 @@ function New-TestMatrix {
         Add-Result -Name 'POS-SCLOGON' -Status 'Skip' -Detail $_.Exception.Message
     }
 
+    $ChainCase = $null
+    try {
+        $ChainCase = New-ChainedTestCertificate
+        Add-Result -Name 'RFC6187-CHAIN-SETUP' -Status 'Pass' -Detail `
+            'Created leaf, intermediate, and self-signed root certificates.'
+    }
+    catch {
+        Add-Result -Name 'RFC6187-CHAIN-SETUP' -Status 'Skip' -Detail $_.Exception.Message
+    }
+
     return [PSCustomObject]@{
         Positive       = $Matrix
         Negative       = $Negative
         SmartCardLogon = $SmartCardLogon
+        ChainCase      = $ChainCase
     }
 }
 
 
 
 # Test SSH connectivity using plink with certificate authentication
-function Invoke-PlinkTest([string]$Name, [string]$CertId, [string[]]$HostKeys, [switch]$NoRetry) {
-    $ArgList = @('-batch', '-ssh', '-P', $Port.ToString(), '-l', $UserName) +
+function Invoke-PlinkTest(
+    [string]$Name,
+    [string]$CertId,
+    [string[]]$HostKeys,
+    [switch]$NoRetry,
+    [int]$ServerPort = $Port
+) {
+    $ArgList = @('-batch', '-ssh', '-P', $ServerPort.ToString(), '-l', $UserName) +
     ($HostKeys | ForEach-Object { @('-hostkey', $_) }) +
     @('-i', $CertId, $HostName, 'whoami')
 
@@ -755,15 +1154,21 @@ function Invoke-PlinkTest([string]$Name, [string]$CertId, [string[]]$HostKeys, [
         }
     }
 
-    Add-Result -Name "PLINK-$Name" -Status 'Pass' -Detail 'Direct CAPI authentication succeeded.'
+    $CredentialType = ($CertId -split ':', 2)[0]
+    Add-Result -Name "PLINK-$Name" -Status 'Pass' -Detail "Direct $CredentialType authentication succeeded."
 }
 
 # Test SFTP connectivity using psftp with certificate authentication
-function Invoke-PsftpTest([string]$Name, [string]$CertId, [string[]]$HostKeys) {
+function Invoke-PsftpTest(
+    [string]$Name,
+    [string]$CertId,
+    [string[]]$HostKeys,
+    [int]$ServerPort = $Port
+) {
     $Batch = Join-Path $script:Paths.Run "psftp-$Name.txt"
     Set-Content -LiteralPath $Batch -Value @('pwd', 'quit') -Encoding ascii
 
-    $ArgList = @('-batch', '-P', $Port.ToString(), '-l', $UserName) +
+    $ArgList = @('-batch', '-P', $ServerPort.ToString(), '-l', $UserName) +
     ($HostKeys | ForEach-Object { @('-hostkey', $_) }) +
     @('-i', $CertId, '-b', $Batch, $HostName)
 
@@ -775,7 +1180,12 @@ function Invoke-PsftpTest([string]$Name, [string]$CertId, [string[]]$HostKeys) {
 }
 
 # Test secure file copy using pscp with certificate authentication
-function Invoke-PscpTest([string]$Name, [string]$CertId, [string[]]$HostKeys) {
+function Invoke-PscpTest(
+    [string]$Name,
+    [string]$CertId,
+    [string[]]$HostKeys,
+    [int]$ServerPort = $Port
+) {
     if (-not (Test-Path -LiteralPath $script:Paths.Pscp -PathType Leaf)) {
         Add-Result -Name "PSCP-$Name" -Status 'Skip' -Detail 'pscp.exe not found; skipping PSCP test.'
         return
@@ -785,7 +1195,7 @@ function Invoke-PscpTest([string]$Name, [string]$CertId, [string[]]$HostKeys) {
     Set-Content -LiteralPath $LocalFile -Value "PuTTYCAC-PSCP-TEST-$Name" -Encoding ascii
 
     $RemotePath = "$UserName@${HostName}:pscp-$Name.txt"
-    $ArgList = @('-batch', '-P', $Port.ToString(), '-l', $UserName) +
+    $ArgList = @('-batch', '-P', $ServerPort.ToString(), '-l', $UserName) +
     ($HostKeys | ForEach-Object { @('-hostkey', $_) }) +
     @('-i', $CertId, $LocalFile, $RemotePath)
 
@@ -795,15 +1205,22 @@ function Invoke-PscpTest([string]$Name, [string]$CertId, [string[]]$HostKeys) {
 }
 
 # Test SSH authentication via Pageant acting as SSH agent (uses OpenSSH ssh.exe)
-function Invoke-PageantAgentTest([string]$Name, [string]$CertId, [string[]]$HostKeys) {
+function Invoke-PageantAgentTest(
+    [string]$Name,
+    [string]$CertId,
+    [string[]]$HostKeys,
+    [int]$ServerPort = $Port,
+    [string]$HostKeyDirectory = $script:Paths.PkixHostKeys
+) {
     $Bridge = Start-Pageant -Arguments @($CertId)
 
     try {
         # Build known_hosts from the actual host public key files — $HostKeys contains
         # fingerprints for plink, but ssh.exe needs "hostname keytype base64key" lines.
-        $KnownHostsPath = Join-Path $script:Paths.Run 'pageant_known_hosts'
-        $KnownHostsLines = Get-ChildItem -LiteralPath $script:Paths.PkixHostKeys -Filter 'ssh_host_*_key.pub' -File |
-            ForEach-Object { "$HostName $((Get-Content -LiteralPath $_.FullName -Raw).Trim())" }
+        $KnownHostsPath = Join-Path $script:Paths.Run "pageant_known_hosts_$Name"
+        $KnownHostsHost = if ($ServerPort -eq 22) { $HostName } else { "[$HostName]:$ServerPort" }
+        $KnownHostsLines = Get-ChildItem -LiteralPath $HostKeyDirectory -Filter 'ssh_host_*_key.pub' -File |
+            ForEach-Object { "$KnownHostsHost $((Get-Content -LiteralPath $_.FullName -Raw).Trim())" }
         Set-Content -LiteralPath $KnownHostsPath -Value $KnownHostsLines -Encoding ascii
 
         # Write a config file so paths with spaces are properly quoted (inline -o quoting
@@ -818,7 +1235,7 @@ function Invoke-PageantAgentTest([string]$Name, [string]$CertId, [string[]]$Host
 
         $ArgList = @(
             '-F', $SshConfigPath,
-            '-p', $Port.ToString(),
+            '-p', $ServerPort.ToString(),
             '-l', $UserName,
             $HostName,
             'whoami'
@@ -832,6 +1249,502 @@ function Invoke-PageantAgentTest([string]$Name, [string]$CertId, [string[]]$Host
     }
     finally {
         if ($Bridge.Process -and -not $Bridge.Process.HasExited) { Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+# Validate standard public-key authentication against Dropbear, an SSH server
+# implementation independent of the OpenSSH-derived PKIX-SSH server above.
+function Test-DropbearInteroperability(
+    [object[]]$Cases,
+    [object]$AgentTestCase,
+    [object]$UnauthorizedCase
+) {
+    $DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+    if (-not $DockerCmd) { throw 'Docker is unavailable for Dropbear interoperability testing.' }
+    if (-not (Test-Path -LiteralPath $DropbearDockerfile -PathType Leaf)) {
+        throw "Dropbear Dockerfile not found at $DropbearDockerfile"
+    }
+
+    $AuthKeysPath = Join-Path $script:Paths.Run 'dropbear_authorized_keys'
+    $HostKeyDirectory = Join-Path $script:Paths.Run 'dropbear_hostkeys'
+
+    try {
+        Write-Host 'Building Dropbear Docker image (cached after first build)...'
+        $BuildContext = Split-Path -Parent $DropbearDockerfile
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'build', '-t', $DropbearImageName, $BuildContext
+        ) | Out-Null
+
+        $AuthorizedKeys = @($Cases | ForEach-Object { $_.AuthorizedKey } | Where-Object { $_ })
+        if ($AuthorizedKeys.Count -eq 0) { throw 'No raw SSH public keys were available for Dropbear testing.' }
+        Set-Content -LiteralPath $AuthKeysPath -Value $AuthorizedKeys -Encoding ascii
+
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'rm', '-f', $DropbearContainerName
+        ) -IgnoreExitCode | Out-Null
+
+        Write-Host "Starting Dropbear Docker container on port $DropbearPort..."
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'run', '-d',
+            '--name', $DropbearContainerName,
+            '-p', "127.0.0.1:$($DropbearPort):2223",
+            $DropbearImageName
+        ) | Out-Null
+
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'cp', $AuthKeysPath,
+            "${DropbearContainerName}:/home/testuser/.ssh/authorized_keys"
+        ) | Out-Null
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'exec', $DropbearContainerName, 'sh', '-c',
+            'chown testuser:testuser /home/testuser/.ssh/authorized_keys && chmod 600 /home/testuser/.ssh/authorized_keys'
+        ) | Out-Null
+
+        $Listening = $false
+        $Timeout = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $Timeout) {
+            if (Get-NetTCPConnection -LocalPort $DropbearPort -ErrorAction SilentlyContinue) {
+                $Listening = $true
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $Listening) { throw "Dropbear failed to listen on port $DropbearPort." }
+
+        New-Directory $HostKeyDirectory | Out-Null
+        $HostKeyFiles = @(
+            [PSCustomObject]@{ Name = 'rsa'; Path = '/etc/dropbear/dropbear_rsa_host_key' }
+            [PSCustomObject]@{ Name = 'ecdsa'; Path = '/etc/dropbear/dropbear_ecdsa_host_key' }
+            [PSCustomObject]@{ Name = 'ed25519'; Path = '/etc/dropbear/dropbear_ed25519_host_key' }
+        )
+        foreach ($HostKeyFile in $HostKeyFiles) {
+            $Output = Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+                'exec', $DropbearContainerName, 'dropbearkey', '-y', '-f', $HostKeyFile.Path
+            )
+            $PublicKeyLine = $Output.StdOut -split "`r?`n" |
+                Where-Object { $_ -match '^(ssh-|ecdsa-)' } |
+                Select-Object -First 1
+            if (-not $PublicKeyLine) { throw "Unable to extract Dropbear $($HostKeyFile.Name) host public key." }
+
+            $PublicKeyPath = Join-Path $HostKeyDirectory "ssh_host_dropbear_$($HostKeyFile.Name)_key.pub"
+            Set-Content -LiteralPath $PublicKeyPath -Value $PublicKeyLine -Encoding ascii
+        }
+
+        $SshKeyGen = Get-CommandPath (Join-Path $script:Paths.OpenSSH 'ssh-keygen.exe')
+        $HostKeys = @($(Get-ChildItem -LiteralPath $HostKeyDirectory -Filter 'ssh_host_*_key.pub' -File |
+            ForEach-Object {
+                $Output = Invoke-Native -FilePath $SshKeyGen -ArgumentList @('-lf', $_.FullName)
+                if ($Output.StdOut -match '^\S+\s+(\S+)\s+') { $Matches[1] }
+            }) | Where-Object { $_ } | Select-Object -Unique)
+        if ($HostKeys.Count -eq 0) { throw 'Unable to calculate Dropbear host-key fingerprints.' }
+
+        $VersionResult = Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'exec', $DropbearContainerName, '/usr/sbin/dropbear', '-V'
+        ) -IgnoreExitCode
+        $Version = (($VersionResult.StdOut, $VersionResult.StdErr) -join ' ').Trim()
+        Add-Result -Name 'DROPBEAR-SETUP' -Status 'Pass' `
+            -Detail "Started Dockerized $Version for independent SSH implementation coverage."
+
+        if ($UnauthorizedCase) {
+            $ArgList = @('-batch', '-ssh', '-P', $DropbearPort.ToString(), '-l', $UserName) +
+                ($HostKeys | ForEach-Object { @('-hostkey', $_) }) +
+                @('-i', $UnauthorizedCase.CertId, $HostName, 'whoami')
+            $Result = Invoke-Native -FilePath $script:Paths.Plink -ArgumentList $ArgList -IgnoreExitCode
+            if ($Result.ExitCode -eq 0) {
+                throw 'Dropbear unexpectedly authenticated a public key absent from authorized_keys.'
+            }
+
+            $FailureText = "$($Result.StdOut)`n$($Result.StdErr)"
+            if ($FailureText -notmatch '(?i)(authenticat|public[ -]?key|publickey)') {
+                throw "Dropbear unauthorized-key test failed for an unrelated reason: $FailureText"
+            }
+            Add-Result -Name 'DROPBEAR-AUTH-MISMATCH' -Status 'Pass' `
+                -Detail 'Dropbear rejected a valid signing key absent from its authorized_keys file.'
+        }
+
+        foreach ($Case in $Cases) {
+            $TestName = "DROPBEAR-$($Case.Name)"
+            Invoke-PlinkTest -Name $TestName -CertId $Case.CertId -HostKeys $HostKeys -ServerPort $DropbearPort
+            Invoke-PscpTest -Name $TestName -CertId $Case.CertId -HostKeys $HostKeys -ServerPort $DropbearPort
+            if (Test-Path -LiteralPath $script:Paths.Psftp -PathType Leaf) {
+                Invoke-PsftpTest -Name $TestName -CertId $Case.CertId -HostKeys $HostKeys -ServerPort $DropbearPort
+            }
+        }
+
+        if ($AgentTestCase) {
+            Invoke-PageantAgentTest -Name "DROPBEAR-$($AgentTestCase.Name)" `
+                -CertId $AgentTestCase.CertId -HostKeys $HostKeys `
+                -ServerPort $DropbearPort -HostKeyDirectory $HostKeyDirectory
+        }
+    }
+    catch {
+        $Logs = Invoke-Native -FilePath $DockerCmd.Source `
+            -ArgumentList @('logs', $DropbearContainerName) -IgnoreExitCode
+        $LogText = (($Logs.StdOut, $Logs.StdErr) -join "`n").Trim()
+        throw "Dropbear interoperability testing failed: $($_.Exception.Message)`n$LogText"
+    }
+    finally {
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'rm', '-f', $DropbearContainerName
+        ) -IgnoreExitCode | Out-Null
+        Remove-Item -LiteralPath $AuthKeysPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $HostKeyDirectory -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Validate RFC 6187 certificate authentication against wolfSSH. wolfSSH is an
+# independent SSH and X.509 implementation, so success here catches encoding,
+# chain, and signature assumptions that PKIX-SSH might happen to share with the
+# PuTTY/OpenSSH implementation family.
+function Test-WolfSshX509Interoperability(
+    [object]$ChainCase,
+    [object]$UntrustedCase
+) {
+    if (-not $ChainCase) {
+        Add-Result -Name 'WOLFSSH-X509' -Status 'Skip' -Detail `
+            'No RFC 6187 certificate-chain test case was available.'
+        return
+    }
+
+    $DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+    if (-not $DockerCmd) { throw 'Docker is unavailable for wolfSSH X.509 interoperability testing.' }
+    if (-not (Test-Path -LiteralPath $WolfSshDockerfile -PathType Leaf)) {
+        throw "wolfSSH Dockerfile not found at $WolfSshDockerfile"
+    }
+
+    $RootPemPath = Join-Path $script:Paths.Run 'wolfssh-client-ca.pem'
+    $HostKeyDirectory = Join-Path $script:Paths.Run 'wolfssh_hostkeys'
+
+    try {
+        Write-Host 'Building wolfSSH Docker image with RFC 6187 support (cached after first build)...'
+        $BuildContext = Split-Path -Parent $WolfSshDockerfile
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'build', '-t', $WolfSshImageName, $BuildContext
+        ) | Out-Null
+
+        Write-CertificatePem -Certificate $ChainCase.Root -Path $RootPemPath
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'rm', '-f', $WolfSshContainerName
+        ) -IgnoreExitCode | Out-Null
+
+        # The CA must exist before wolfsshd starts because it loads its trust
+        # manager during process initialization.
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'create',
+            '--name', $WolfSshContainerName,
+            '-p', "127.0.0.1:$($WolfSshPort):2224",
+            $WolfSshImageName
+        ) | Out-Null
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'cp', $RootPemPath,
+            "${WolfSshContainerName}:/etc/wolfssh/client-ca.pem"
+        ) | Out-Null
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'start', $WolfSshContainerName
+        ) | Out-Null
+
+        $Listening = $false
+        $Timeout = (Get-Date).AddSeconds(15)
+        while ((Get-Date) -lt $Timeout) {
+            if (Get-NetTCPConnection -LocalPort $WolfSshPort -ErrorAction SilentlyContinue) {
+                $Listening = $true
+                break
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $Listening) { throw "wolfSSH failed to listen on port $WolfSshPort." }
+
+        New-Directory $HostKeyDirectory | Out-Null
+        $PublicKeyLine = (Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'exec', $WolfSshContainerName, 'cat', '/etc/wolfssh/server-key.pub'
+        )).StdOut.Trim()
+        if ($PublicKeyLine -notmatch '^(ssh-|ecdsa-)') {
+            throw 'Unable to extract the wolfSSH server host public key.'
+        }
+
+        $PublicKeyPath = Join-Path $HostKeyDirectory 'ssh_host_wolfssh_key.pub'
+        Set-Content -LiteralPath $PublicKeyPath -Value $PublicKeyLine -Encoding ascii
+        $SshKeyGen = Get-CommandPath (Join-Path $script:Paths.OpenSSH 'ssh-keygen.exe')
+        $FingerprintOutput = Invoke-Native -FilePath $SshKeyGen -ArgumentList @('-lf', $PublicKeyPath)
+        if ($FingerprintOutput.StdOut -notmatch '^\S+\s+(\S+)\s+') {
+            throw 'Unable to calculate the wolfSSH host-key fingerprint.'
+        }
+        $WolfSshHostKeys = @($Matches[1])
+
+        Add-Result -Name 'WOLFSSH-X509-SETUP' -Status 'Pass' -Detail `
+            'Started Dockerized wolfSSH 1.5.0 with RFC 6187 enabled and only the test root CA trusted.'
+
+        $WolfSshCases = [List[object]]::new()
+        $WolfSshCases.Add([PSCustomObject]@{
+                Name      = 'RSA-CHAIN'
+                CertId    = $ChainCase.CertId
+                Algorithm = 'x509v3-ssh-rsa'
+            }) | Out-Null
+        foreach ($EcdsaLeaf in $ChainCase.EcdsaLeaves) {
+            $WolfSshCases.Add([PSCustomObject]@{
+                    Name      = $EcdsaLeaf.Name
+                    CertId    = $EcdsaLeaf.CertId
+                    Algorithm = "x509v3-ecdsa-sha2-nistp$($EcdsaLeaf.Bits)"
+                }) | Out-Null
+        }
+
+        # wolfsshd's sample exec handler currently exits successfully without
+        # relaying command stdout. For this provider, assert the client exit
+        # status here and corroborate certificate authorization from the server
+        # log below instead of depending on `whoami` output.
+        foreach ($Case in $WolfSshCases) {
+            $PlinkArgs = @('-batch', '-ssh', '-P', $WolfSshPort.ToString(), '-l', $UserName) +
+                ($WolfSshHostKeys | ForEach-Object { @('-hostkey', $_) }) +
+                @('-i', $Case.CertId, $HostName, 'whoami')
+            Invoke-Native -FilePath $script:Paths.Plink -ArgumentList $PlinkArgs | Out-Null
+            Add-Result -Name "PLINK-WOLFSSH-X509-$($Case.Name)" -Status 'Pass' -Detail `
+                "Direct CAPI authentication with $($Case.Algorithm) and exec-session setup succeeded."
+        }
+        if ($UntrustedCase) {
+            $UntrustedArgs = @('-batch', '-ssh', '-P', $WolfSshPort.ToString(), '-l', $UserName) +
+                ($WolfSshHostKeys | ForEach-Object { @('-hostkey', $_) }) +
+                @('-i', $UntrustedCase.CertId, $HostName, 'whoami')
+            $UntrustedResult = Invoke-Native -FilePath $script:Paths.Plink `
+                -ArgumentList $UntrustedArgs -IgnoreExitCode
+            if ($UntrustedResult.ExitCode -eq 0) {
+                throw 'wolfSSH unexpectedly accepted a certificate outside its configured trust hierarchy.'
+            }
+
+            $FailureText = "$($UntrustedResult.StdOut)`n$($UntrustedResult.StdErr)"
+            if ($FailureText -notmatch '(?i)(authenticat|refused our key|public[ -]?key)') {
+                throw "The wolfSSH negative control failed for a reason unrelated to authentication: $FailureText"
+            }
+            Add-Result -Name 'WOLFSSH-X509-UNTRUSTED-REJECTED' -Status 'Pass' -Detail `
+                'wolfSSH rejected an otherwise usable RSA client certificate outside the configured CA hierarchy.'
+        }
+
+        $Logs = Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'logs', $WolfSshContainerName
+        ) -IgnoreExitCode
+        $LogText = "$($Logs.StdOut)`n$($Logs.StdErr)"
+        $CaAuthorizationCount = [regex]::Matches(
+            $LogText, 'Relying on CA for public key check'
+        ).Count
+        if ($CaAuthorizationCount -lt $WolfSshCases.Count) {
+            throw "wolfSSH recorded only $CaAuthorizationCount CA-based authorizations for $($WolfSshCases.Count) successful certificate cases."
+        }
+
+        Add-Result -Name 'WOLFSSH-X509-RFC6187' -Status 'Pass' -Detail `
+            'Independent wolfSSH validation accepted RSA and ECDSA P-256/P-384/P-521 leaf/intermediate chains and authenticated them to the configured root.'
+    }
+    catch {
+        $Logs = Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'logs', $WolfSshContainerName
+        ) -IgnoreExitCode
+        throw "wolfSSH X.509 interoperability testing failed: $($_.Exception.Message)`n$($Logs.StdOut)`n$($Logs.StdErr)"
+    }
+    finally {
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'rm', '-f', $WolfSshContainerName
+        ) -IgnoreExitCode | Out-Null
+        Remove-Item -LiteralPath $HostKeyDirectory -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $RootPemPath -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Validate every RFC 6187 RSA/ECDSA algorithm against AsyncSSH. A single
+# container exposes one listener per certificate algorithm so each successful
+# connection proves the intended negotiation rather than relying on client
+# preference. AsyncSSH also supplies complete exec, SCP, and SFTP handlers.
+function Test-AsyncSshX509Interoperability(
+    [object]$ChainCase,
+    [object]$UntrustedCase
+) {
+    if (-not $ChainCase) {
+        Add-Result -Name 'ASYNCSSH-X509' -Status 'Skip' -Detail `
+            'No RFC 6187 certificate-chain test case was available.'
+        return
+    }
+
+    $DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+    if (-not $DockerCmd) { throw 'Docker is unavailable for AsyncSSH X.509 interoperability testing.' }
+    if (-not (Test-Path -LiteralPath $AsyncSshDockerfile -PathType Leaf)) {
+        throw "AsyncSSH Dockerfile not found at $AsyncSshDockerfile"
+    }
+
+    $RootPemPath = Join-Path $script:Paths.Run 'asyncssh-client-ca.pem'
+    $AuthorizedKeysPath = Join-Path $script:Paths.Run 'asyncssh-authorized-keys'
+    $HostKeyDirectory = Join-Path $script:Paths.Run 'asyncssh_hostkeys'
+
+    try {
+        Write-Host 'Building AsyncSSH Docker image with RFC 6187 support (cached after first build)...'
+        $BuildContext = Split-Path -Parent $AsyncSshDockerfile
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'build', '-t', $AsyncSshImageName, $BuildContext
+        ) | Out-Null
+
+        Write-CertificatePem -Certificate $ChainCase.Root -Path $RootPemPath
+
+        # Subject authorization and CA trust are deliberately separate. The
+        # untrusted control is authorized by subject here, so its later failure
+        # can only be satisfied by certificate-chain validation.
+        $AuthorizedCertificates = [List[X509Certificate2]]::new()
+        $AuthorizedCertificates.Add($ChainCase.Leaf) | Out-Null
+        foreach ($EcdsaLeaf in $ChainCase.EcdsaLeaves) {
+            $AuthorizedCertificates.Add($EcdsaLeaf.Cert) | Out-Null
+        }
+        if ($UntrustedCase) {
+            $AuthorizedCertificates.Add($UntrustedCase.Cert) | Out-Null
+        }
+
+        $AuthorizedSubjectLines = @($AuthorizedCertificates |
+            ForEach-Object { "principals=`"*`" x509v3-ssh-rsa subject=$($_.Subject)" })
+        Set-Content -LiteralPath $AuthorizedKeysPath -Value $AuthorizedSubjectLines -Encoding ascii
+
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'rm', '-f', $AsyncSshContainerName
+        ) -IgnoreExitCode | Out-Null
+
+        $CreateArgs = [List[string]]::new()
+        foreach ($Argument in @('create', '--name', $AsyncSshContainerName)) {
+            $CreateArgs.Add($Argument) | Out-Null
+        }
+        foreach ($Listener in $AsyncSshListeners) {
+            $CreateArgs.Add('-p') | Out-Null
+            $CreateArgs.Add("127.0.0.1:$($Listener.Port):$($Listener.Port)") | Out-Null
+        }
+        $CreateArgs.Add($AsyncSshImageName) | Out-Null
+
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList $CreateArgs.ToArray() | Out-Null
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'cp', $RootPemPath,
+            "${AsyncSshContainerName}:/etc/asyncssh/client-ca.pem"
+        ) | Out-Null
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'cp', $AuthorizedKeysPath,
+            "${AsyncSshContainerName}:/etc/asyncssh/authorized_keys"
+        ) | Out-Null
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'start', $AsyncSshContainerName
+        ) | Out-Null
+
+        $PendingPorts = @($AsyncSshListeners.Port)
+        $Timeout = (Get-Date).AddSeconds(20)
+        while ($PendingPorts.Count -gt 0 -and (Get-Date) -lt $Timeout) {
+            $PendingPorts = @($PendingPorts | Where-Object {
+                    -not (Get-NetTCPConnection -State Listen -LocalPort $_ -ErrorAction SilentlyContinue)
+                })
+            if ($PendingPorts.Count -gt 0) { Start-Sleep -Milliseconds 500 }
+        }
+        if ($PendingPorts.Count -gt 0) {
+            throw "AsyncSSH failed to listen on port(s): $($PendingPorts -join ', ')."
+        }
+
+        New-Directory $HostKeyDirectory | Out-Null
+        $PublicKeyLine = (Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'exec', $AsyncSshContainerName, 'cat',
+            '/etc/asyncssh/ssh_host_ed25519_key.pub'
+        )).StdOut.Trim()
+        if ($PublicKeyLine -notmatch '^ssh-ed25519\s+') {
+            throw 'Unable to extract the AsyncSSH server host public key.'
+        }
+
+        $PublicKeyPath = Join-Path $HostKeyDirectory 'ssh_host_asyncssh_ed25519_key.pub'
+        Set-Content -LiteralPath $PublicKeyPath -Value $PublicKeyLine -Encoding ascii
+        $SshKeyGen = Get-CommandPath (Join-Path $script:Paths.OpenSSH 'ssh-keygen.exe')
+        $FingerprintOutput = Invoke-Native -FilePath $SshKeyGen -ArgumentList @('-lf', $PublicKeyPath)
+        if ($FingerprintOutput.StdOut -notmatch '^\S+\s+(\S+)\s+') {
+            throw 'Unable to calculate the AsyncSSH host-key fingerprint.'
+        }
+        $AsyncSshHostKeys = @($Matches[1])
+
+        $Version = (Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'exec', $AsyncSshContainerName, 'python', '-c',
+            'import asyncssh; print(asyncssh.__version__)'
+        )).StdOut.Trim()
+        Add-Result -Name 'ASYNCSSH-X509-SETUP' -Status 'Pass' -Detail `
+            "Started Dockerized AsyncSSH $Version with five algorithm-exclusive RFC 6187 listeners and only the test root CA trusted."
+
+        $AsyncSshCases = [List[object]]::new()
+        foreach ($Listener in $AsyncSshListeners) {
+            $CertId = if ($Listener.Bits -eq 0) {
+                $ChainCase.CertId
+            }
+            else {
+                ($ChainCase.EcdsaLeaves |
+                    Where-Object Bits -eq $Listener.Bits |
+                    Select-Object -First 1).CertId
+            }
+            if (-not $CertId) {
+                throw "No certificate was available for AsyncSSH algorithm $($Listener.Algorithm)."
+            }
+
+            $AsyncSshCases.Add([PSCustomObject]@{
+                    Name      = $Listener.Name
+                    CertId    = $CertId
+                    Algorithm = $Listener.Algorithm
+                    Port      = $Listener.Port
+                }) | Out-Null
+        }
+
+        foreach ($Case in $AsyncSshCases) {
+            $TestName = "ASYNCSSH-X509-$($Case.Name)"
+            Invoke-PlinkTest -Name $TestName -CertId $Case.CertId `
+                -HostKeys $AsyncSshHostKeys -ServerPort $Case.Port
+            Invoke-PscpTest -Name $TestName -CertId $Case.CertId `
+                -HostKeys $AsyncSshHostKeys -ServerPort $Case.Port
+            if (Test-Path -LiteralPath $script:Paths.Psftp -PathType Leaf) {
+                Invoke-PsftpTest -Name $TestName -CertId $Case.CertId `
+                    -HostKeys $AsyncSshHostKeys -ServerPort $Case.Port
+            }
+        }
+
+        if ($UntrustedCase) {
+            $Sha256Listener = $AsyncSshListeners |
+                Where-Object Algorithm -eq 'x509v3-rsa2048-sha256' |
+                Select-Object -First 1
+            $UntrustedArgs = @(
+                '-batch', '-ssh', '-P', $Sha256Listener.Port.ToString(),
+                '-l', $UserName
+            ) + ($AsyncSshHostKeys | ForEach-Object { @('-hostkey', $_) }) + @(
+                '-i', $UntrustedCase.CertId, $HostName, 'whoami'
+            )
+            $UntrustedResult = Invoke-Native -FilePath $script:Paths.Plink `
+                -ArgumentList $UntrustedArgs -IgnoreExitCode
+            if ($UntrustedResult.ExitCode -eq 0) {
+                throw 'AsyncSSH unexpectedly accepted a certificate outside its configured trust hierarchy.'
+            }
+
+            $FailureText = "$($UntrustedResult.StdOut)`n$($UntrustedResult.StdErr)"
+            if ($FailureText -notmatch '(?i)(authenticat|refused our key|public[ -]?key)') {
+                throw "The AsyncSSH negative control failed for a reason unrelated to authentication: $FailureText"
+            }
+            Add-Result -Name 'ASYNCSSH-X509-UNTRUSTED-REJECTED' -Status 'Pass' -Detail `
+                'AsyncSSH rejected a subject-authorized RSA certificate outside the configured CA hierarchy.'
+        }
+
+        $Logs = Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'logs', $AsyncSshContainerName
+        ) -IgnoreExitCode
+        $LogText = "$($Logs.StdOut)`n$($Logs.StdErr)"
+        foreach ($Case in $AsyncSshCases) {
+            $Pattern = "Verifying request with $([regex]::Escape($Case.Algorithm)) key"
+            if ($LogText -notmatch $Pattern) {
+                throw "AsyncSSH did not log a verified request using $($Case.Algorithm)."
+            }
+        }
+
+        Add-Result -Name 'ASYNCSSH-X509-RFC6187' -Status 'Pass' -Detail `
+            'Independent AsyncSSH validation accepted both RSA algorithms and ECDSA P-256/P-384/P-521 leaf/intermediate chains, with command, SCP, and SFTP sessions authenticated to the configured root.'
+    }
+    catch {
+        $Logs = Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'logs', $AsyncSshContainerName
+        ) -IgnoreExitCode
+        throw "AsyncSSH X.509 interoperability testing failed: $($_.Exception.Message)`n$($Logs.StdOut)`n$($Logs.StdErr)"
+    }
+    finally {
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'rm', '-f', $AsyncSshContainerName
+        ) -IgnoreExitCode | Out-Null
+        Remove-Item -LiteralPath $HostKeyDirectory -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $RootPemPath -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $AuthorizedKeysPath -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -865,12 +1778,259 @@ function Set-AcceptedAlgorithms {
 
     $DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
     if ($DockerCmd) {
-        $Cmd = "sed -i '/^PubkeyAcceptedAlgorithms/d' /etc/pkixssh/sshd_config && echo 'PubkeyAcceptedAlgorithms $Alg' >> /etc/pkixssh/sshd_config"
+        $Cmd = "sed -i '/^AcceptedAlgorithms/d;/^PubkeyAcceptedAlgorithms/d' /etc/pkixssh/sshd_config && printf '%s\n' 'AcceptedAlgorithms $Alg' 'PubkeyAcceptedAlgorithms $Alg' >> /etc/pkixssh/sshd_config"
         Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @('exec', $PkixContainerName, 'sh', '-c', $Cmd) | Out-Null
+
+        # Verify both the advertised and accepted policies before reloading.
+        $ConfigTail = Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'exec', $PkixContainerName, 'tail', '-n', '2', '/etc/pkixssh/sshd_config'
+        )
+        $ExpectedLines = "AcceptedAlgorithms $Alg`nPubkeyAcceptedAlgorithms $Alg"
+        if (($ConfigTail.StdOut -replace "`r`n", "`n") -ne $ExpectedLines) {
+            throw "Failed to configure PKIX-SSH advertised/accepted algorithms. Expected '$ExpectedLines', got '$($ConfigTail.StdOut)'."
+        }
+
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+            'exec', $PkixContainerName, '/opt/pkixssh/sbin/sshd', '-t',
+            '-f', '/etc/pkixssh/sshd_config'
+        ) | Out-Null
         Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @('kill', '-s', 'HUP', $PkixContainerName) | Out-Null
         # Give sshd a tiny moment to complete the SIGHUP reload
         Start-Sleep -Milliseconds 100
     }
+}
+
+# Capture PKIX-SSH's debug log so X.509 negotiation results can report the
+# public-key algorithm observed by the server, when that detail is available.
+function Get-PkixServerLogs {
+    $DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+    if (-not $DockerCmd -or -not $PkixContainerName) { return '' }
+
+    $Logs = Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+        'logs', $PkixContainerName
+    ) -IgnoreExitCode
+
+    return (($Logs.StdOut, $Logs.StdErr) -join "`n").Trim()
+}
+
+# Return only log output appended after a snapshot. If Docker cannot provide a
+# stable prefix (for example after log rotation), decline to infer an algorithm.
+function Get-NewPkixServerLogs([string]$Before) {
+    $After = Get-PkixServerLogs
+    if (-not $Before) { return $After }
+    if ($After.StartsWith($Before, [StringComparison]::Ordinal)) {
+        return $After.Substring($Before.Length)
+    }
+    return ''
+}
+
+function Get-ObservedX509RsaAlgorithm([string]$LogText) {
+    if (-not $LogText) { return $null }
+
+    $AlgorithmMatches = [regex]::Matches(
+        $LogText,
+        '(?<![A-Za-z0-9@._-])(x509v3-(?:rsa2048-sha256|ssh-rsa))(?![A-Za-z0-9@._-])'
+    )
+    if ($AlgorithmMatches.Count -eq 0) { return $null }
+
+    return $AlgorithmMatches[$AlgorithmMatches.Count - 1].Groups[1].Value
+}
+
+function Read-SshUint32([byte[]]$Data, [ref]$Offset) {
+    $Index = $Offset.Value
+    if ($Index -lt 0 -or $Index -gt $Data.Length - 4) { throw 'Truncated SSH uint32.' }
+    $Value = ([uint32]$Data[$Index] -shl 24) -bor
+        ([uint32]$Data[$Index + 1] -shl 16) -bor
+        ([uint32]$Data[$Index + 2] -shl 8) -bor
+        [uint32]$Data[$Index + 3]
+    $Offset.Value += 4
+    return $Value
+}
+
+function Read-SshString([byte[]]$Data, [ref]$Offset) {
+    $Length = Read-SshUint32 -Data $Data -Offset $Offset
+    $Remaining = $Data.Length - $Offset.Value
+    if ($Remaining -lt 0 -or $Length -gt [uint32]$Remaining) { throw 'Truncated SSH string.' }
+    $IntLength = [int]$Length
+    $Value = [byte[]]::new($IntLength)
+    [Array]::Copy($Data, $Offset.Value, $Value, 0, $IntLength)
+    $Offset.Value += $IntLength
+    return ,$Value
+}
+
+function Read-StreamExact([IO.Stream]$Stream, [int]$Length) {
+    if ($Length -lt 0) { throw 'Invalid negative stream read length.' }
+
+    $Buffer = [byte[]]::new($Length)
+    $Offset = 0
+    while ($Offset -lt $Length) {
+        $BytesRead = $Stream.Read($Buffer, $Offset, $Length - $Offset)
+        if ($BytesRead -le 0) { throw 'SSH agent closed the pipe before completing its response.' }
+        $Offset += $BytesRead
+    }
+
+    return ,$Buffer
+}
+
+# Query the SSH agent protocol directly. OpenSSH's ssh-add cannot decode an
+# identity whose public-key algorithm is unknown to that OpenSSH build, but the
+# wire response still contains the complete RFC 6187 public-key blob.
+function Get-PageantRawKeys([string]$Agent) {
+    $NormalizedAgent = $Agent.Trim().Replace('/', '\')
+    $PipePrefix = '\\.\pipe\'
+    if (-not $NormalizedAgent.StartsWith($PipePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Unsupported Pageant IdentityAgent path '$Agent'."
+    }
+
+    $PipeName = $NormalizedAgent.Substring($PipePrefix.Length)
+    if ([string]::IsNullOrWhiteSpace($PipeName)) { throw 'Pageant IdentityAgent has an empty pipe name.' }
+
+    $Pipe = [IO.Pipes.NamedPipeClientStream]::new(
+        '.', $PipeName, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::None)
+    try {
+        $Pipe.Connect(5000)
+
+        # uint32 packet length (1), followed by SSH2_AGENTC_REQUEST_IDENTITIES (11).
+        $Request = [byte[]](0, 0, 0, 1, 11)
+        $Pipe.Write($Request, 0, $Request.Length)
+        $Pipe.Flush()
+
+        [byte[]]$Header = Read-StreamExact -Stream $Pipe -Length 4
+        $HeaderOffset = 0
+        $FrameLength = Read-SshUint32 -Data $Header -Offset ([ref]$HeaderOffset)
+        $MaximumFrameLength = 16MB
+        if ($FrameLength -lt 1 -or $FrameLength -gt $MaximumFrameLength) {
+            throw "SSH agent returned invalid frame length $FrameLength."
+        }
+
+        [byte[]]$Payload = Read-StreamExact -Stream $Pipe -Length ([int]$FrameLength)
+        $Offset = 0
+        $MessageType = $Payload[$Offset++]
+        if ($MessageType -ne 12) {
+            throw "SSH agent returned message type $MessageType instead of SSH2_AGENT_IDENTITIES_ANSWER (12)."
+        }
+
+        $IdentityCount = Read-SshUint32 -Data $Payload -Offset ([ref]$Offset)
+        $Remaining = $Payload.Length - $Offset
+        if ($Remaining -lt 0 -or $IdentityCount -gt [uint32][Math]::Floor($Remaining / 8)) {
+            throw "SSH agent identity count $IdentityCount cannot fit in its response frame."
+        }
+
+        $Utf8 = [Text.UTF8Encoding]::new($false, $true)
+        $Identities = [Collections.Generic.List[object]]::new()
+        for ($Index = [uint32]0; $Index -lt $IdentityCount; $Index++) {
+            [byte[]]$Blob = Read-SshString -Data $Payload -Offset ([ref]$Offset)
+            if ($Blob.Length -eq 0) { throw "SSH agent identity $Index has an empty public-key blob." }
+            [byte[]]$CommentBytes = Read-SshString -Data $Payload -Offset ([ref]$Offset)
+            $Identities.Add([PSCustomObject]@{
+                Blob    = $Blob
+                Comment = $Utf8.GetString($CommentBytes)
+            }) | Out-Null
+        }
+
+        if ($Offset -ne $Payload.Length) { throw 'SSH agent identities response contains trailing data.' }
+        return $Identities.ToArray()
+    }
+    finally {
+        $Pipe.Dispose()
+    }
+}
+
+function Test-X509ChainEncoding([object]$ChainCase) {
+    if (-not $ChainCase) {
+        Add-Result -Name 'RFC6187-CHAIN' -Status 'Skip' -Detail 'Chain certificate creation was unavailable.'
+        return
+    }
+
+    $Bridge = Start-Pageant -Arguments @(
+        '-trustedcertsonlyoff', '-smartcardlogoncertsonlyoff', $ChainCase.CertId)
+    try {
+        $Identity = $null
+        $Deadline = (Get-Date).AddSeconds(10)
+        do {
+            $Identity = Get-PageantRawKeys -Agent $Bridge.Agent |
+                Where-Object { $_.Comment.Equals($ChainCase.CertId, [StringComparison]::Ordinal) } |
+                Select-Object -First 1
+            if (-not $Identity) { Start-Sleep -Milliseconds 200 }
+        }
+        while (-not $Identity -and (Get-Date) -lt $Deadline)
+        if (-not $Identity) { throw 'Pageant did not expose the X.509 RSA chain key.' }
+
+        [byte[]]$Blob = $Identity.Blob
+        $Offset = 0
+        $Algorithm = [Encoding]::ASCII.GetString(
+            (Read-SshString -Data $Blob -Offset ([ref]$Offset)))
+        if ($Algorithm -ne 'x509v3-ssh-rsa') { throw "Unexpected inner algorithm '$Algorithm'." }
+
+        $CertificateCount = Read-SshUint32 -Data $Blob -Offset ([ref]$Offset)
+        if ($CertificateCount -ne 2) {
+            throw "Expected leaf and intermediate only, got $CertificateCount certificates."
+        }
+
+        $WireLeaf = Read-SshString -Data $Blob -Offset ([ref]$Offset)
+        $WireIntermediate = Read-SshString -Data $Blob -Offset ([ref]$Offset)
+        if ([Convert]::ToBase64String($WireLeaf) -ne
+            [Convert]::ToBase64String($ChainCase.Leaf.RawData)) {
+            throw 'The first certificate was not the selected leaf.'
+        }
+        if ([Convert]::ToBase64String($WireIntermediate) -ne
+            [Convert]::ToBase64String($ChainCase.Intermediate.RawData)) {
+            throw 'The second certificate was not the issuing intermediate.'
+        }
+
+        $OcspCount = Read-SshUint32 -Data $Blob -Offset ([ref]$Offset)
+        if ($OcspCount -ne 0 -or $Offset -ne $Blob.Length) {
+            throw 'Unexpected OCSP responses or trailing RFC 6187 data.'
+        }
+
+        Add-Result -Name 'RFC6187-CHAIN' -Status 'Pass' -Detail `
+            'Verified leaf-to-intermediate order, self-signed-root omission, and exact blob framing.'
+    }
+    finally {
+        if ($Bridge.Process -and -not $Bridge.Process.HasExited) {
+            Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+function Test-X509ChainAuthentication([object]$ChainCase, [string[]]$HostKeys) {
+    if (-not $ChainCase) {
+        Add-Result -Name 'RFC6187-CHAIN-AUTH' -Status 'Skip' -Detail `
+            'Chain certificate creation was unavailable.'
+        return
+    }
+
+    # An exclusive server policy makes a successful connection direct evidence
+    # that the SHA-256 X.509 algorithm was used. The authorized_keys entry has
+    # only the leaf, and the server trust store has only the root, so validation
+    # also requires the intermediate sent in PuTTY's RFC 6187 public-key blob.
+    $ObservedAlgorithm = $null
+    try {
+        Set-PkixSelfIssuedPolicy -Allow $false
+        Set-AcceptedAlgorithms -CustomAlgorithm 'x509v3-rsa2048-sha256'
+        Start-Sleep -Milliseconds 300
+        $LogSnapshot = Get-PkixServerLogs
+        Invoke-PlinkTest -Name 'X509v3-Intermediate-Chain' `
+            -CertId $ChainCase.CertId -HostKeys $HostKeys
+
+        $ObservedAlgorithm = Get-ObservedX509RsaAlgorithm -LogText (
+            Get-NewPkixServerLogs -Before $LogSnapshot)
+        if ($ObservedAlgorithm -and $ObservedAlgorithm -ne 'x509v3-rsa2048-sha256') {
+            throw "Server log recorded '$ObservedAlgorithm' while configured exclusively for x509v3-rsa2048-sha256."
+        }
+    }
+    finally {
+        # The rest of the interoperability matrix intentionally exercises
+        # self-signed leaves, so restore the server's original test policy.
+        Set-PkixSelfIssuedPolicy -Allow $true
+    }
+
+    $Observation = if ($ObservedAlgorithm) {
+        ' The server debug log recorded x509v3-rsa2048-sha256.'
+    }
+    else { '' }
+    Add-Result -Name 'RFC6187-CHAIN-AUTH' -Status 'Pass' -Detail `
+        "Authenticated with a leaf/intermediate/root hierarchy while the server held only the leaf authorization and root trust anchor.$Observation"
 }
 
 # Test that -allowanycert permits authentication with an untrusted certificate
@@ -881,13 +2041,15 @@ function Test-AllowAnyCert([object]$UntrustedCase, [string[]]$HostKeys) {
     }
 
     $UntrustedKey = Get-OpenSshKeyLine -Certificate $UntrustedCase.Cert
-    $Marker = "$($script:State.Marker) ALLOWANYCERT"
+    $CleanupTag = 'PuTTYCAC-TEST-ALLOWANYCERT'
+    $Marker = "# $CleanupTag"
+    $TaggedUntrustedKey = "$UntrustedKey $CleanupTag"
     $DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
 
     if ($DockerCmd) {
         # Temporarily inject the untrusted public key into the container's authorized_keys file
         Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
-            'exec', $PkixContainerName, 'sh', '-c', "echo '$Marker' >> /authorized_keys && echo '$UntrustedKey' >> /authorized_keys"
+            'exec', $PkixContainerName, 'sh', '-c', "echo '$Marker' >> /authorized_keys && echo '$TaggedUntrustedKey' >> /authorized_keys"
         ) | Out-Null
     }
 
@@ -903,10 +2065,11 @@ function Test-AllowAnyCert([object]$UntrustedCase, [string[]]$HostKeys) {
         Add-Result -Name 'ALLOWANYCERT' -Status 'Pass' -Detail 'plink authenticated with untrusted certificate using -allowanycert.'
     }
     finally {
-        # Clean up the container's authorized_keys by removing the temporary untrusted key lines
+        # Both temporary lines carry the same tag, so cleanup removes the marker
+        # and the injected key independently without relying on line adjacency.
         if ($DockerCmd) {
             Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
-                'exec', $PkixContainerName, 'sh', '-c', "sed -i '/ALLOWANYCERT/d' /authorized_keys"
+                'exec', $PkixContainerName, 'sh', '-c', "sed -i '/$CleanupTag/d' /authorized_keys"
             ) -IgnoreExitCode | Out-Null
         }
 
@@ -938,14 +2101,29 @@ function Test-PkixAuthMismatch([object]$Case, [string[]]$HostKeys, [string]$Rest
         @('-i', $Case.CertId, $HostName, 'whoami')
 
         $Result = Invoke-Native -FilePath $script:Paths.Plink -ArgumentList $ArgList -IgnoreExitCode
-        $Succeeded = $Result.ExitCode -eq 0 -and $Result.StdOut -match [regex]::Escape($UserName)
+        if ($Result.ExitCode -eq 0) {
+            $Detail = if ($Result.StdOut -match [regex]::Escape($UserName)) {
+                "Expected auth failure with intentionally mismatched PubkeyAcceptedAlgorithms " +
+                "($MismatchAlgorithm), but authentication succeeded."
+            }
+            else {
+                "Expected auth failure with intentionally mismatched PubkeyAcceptedAlgorithms " +
+                "($MismatchAlgorithm), but plink exited successfully with unexpected output: $($Result.StdOut)"
+            }
+            Add-Result -Name 'PKIX-AUTH-MISMATCH' -Status 'Fail' -Detail $Detail
+            return
+        }
 
-        if ($Succeeded) {
-            Add-Result -Name 'PKIX-AUTH-MISMATCH' -Status 'Fail' -Detail "Expected auth failure with intentionally mismatched PubkeyAcceptedAlgorithms ($MismatchAlgorithm), but authentication succeeded."
+        $FailureText = "$($Result.StdOut)`n$($Result.StdErr)"
+        if ($FailureText -notmatch '(?i)(authenticat|refused our key|public[ -]?key)') {
+            Add-Result -Name 'PKIX-AUTH-MISMATCH' -Status 'Fail' `
+                -Detail "The mismatch test failed for a reason unrelated to authentication: $FailureText"
+            return
         }
-        else {
-            Add-Result -Name 'PKIX-AUTH-MISMATCH' -Status 'Pass' -Detail "Intentionally mismatched PubkeyAcceptedAlgorithms ($MismatchAlgorithm); authentication failed as expected."
-        }
+
+        $Detail = "Intentionally mismatched PubkeyAcceptedAlgorithms ($MismatchAlgorithm); " +
+            'authentication failed as expected.'
+        Add-Result -Name 'PKIX-AUTH-MISMATCH' -Status 'Pass' -Detail $Detail
     }
     finally {
         Set-AcceptedAlgorithms -CustomAlgorithm $RestoreAlgorithm
@@ -1049,7 +2227,8 @@ function Get-PageantKeys([string]$Agent) {
 
     if ($Result.ExitCode -ne 0 -and $Result.StdErr -notmatch 'The agent has no identities' -and $Result.StdOut -notmatch 'The agent has no identities') { throw "ssh-add -L failed: Exit=$($Result.ExitCode) Out=$($Result.StdOut) Err=$($Result.StdErr)" }
 
-    return @($Result.StdOut -split "`r?`n" | Where-Object { $_ -match '^(ssh-|ecdsa-)' })
+    return @($Result.StdOut -split "`r?`n" |
+        Where-Object { $_ -match '^(ssh-|ecdsa-|x509v3-)' })
 }
 
 # Get registry DWord value from PuTTY settings
@@ -1275,7 +2454,7 @@ function Test-CapiArgumentPassing([string]$CertId) {
                 $StdOut = $OutTask.GetAwaiter().GetResult().Trim()
                 $StdErr = $ErrTask.GetAwaiter().GetResult().Trim()
                 $Output = "$StdOut`n$StdErr"
-                
+
                 # Check for command line errors indicating argument parsing failed
                 if ($Output -match 'unknown option|unrecognised|requires an argument') {
                     throw "Command line validation failed: $Output"
@@ -1326,6 +2505,42 @@ function Write-Summary {
 }
 
 # Main execution block
+$PkixContainerName = 'puttycac-pkixssh-test'
+$PkixImageName = 'puttycac/pkixssh-test'
+$PkixDockerfile = Join-Path $script:State.WorkspaceRoot 'tools\docker\pkixssh\Dockerfile'
+$DropbearContainerName = 'puttycac-dropbear-test'
+$DropbearImageName = 'puttycac/dropbear-test'
+$DropbearDockerfile = Join-Path $script:State.WorkspaceRoot 'tools\docker\dropbear\Dockerfile'
+$DropbearPort = 2223
+$WolfSshContainerName = 'puttycac-wolfssh-test'
+$WolfSshImageName = 'puttycac/wolfssh-test'
+$WolfSshDockerfile = Join-Path $script:State.WorkspaceRoot 'tools\docker\wolfssh\Dockerfile'
+$WolfSshPort = 2224
+$AsyncSshContainerName = 'puttycac-asyncssh-test'
+$AsyncSshImageName = 'puttycac/asyncssh-test'
+$AsyncSshDockerfile = Join-Path $script:State.WorkspaceRoot 'tools\docker\asyncssh\Dockerfile'
+$AsyncSshListeners = @(
+    [PSCustomObject]@{
+        Name = 'RSA-SHA256-CHAIN'; Algorithm = 'x509v3-rsa2048-sha256'; Port = 2225; Bits = 0
+    }
+    [PSCustomObject]@{
+        Name = 'RSA-SHA1-CHAIN'; Algorithm = 'x509v3-ssh-rsa'; Port = 2226; Bits = 0
+    }
+    [PSCustomObject]@{
+        Name = 'ECDSA-P256-CHAIN'; Algorithm = 'x509v3-ecdsa-sha2-nistp256'; Port = 2227; Bits = 256
+    }
+    [PSCustomObject]@{
+        Name = 'ECDSA-P384-CHAIN'; Algorithm = 'x509v3-ecdsa-sha2-nistp384'; Port = 2228; Bits = 384
+    }
+    [PSCustomObject]@{
+        Name = 'ECDSA-P521-CHAIN'; Algorithm = 'x509v3-ecdsa-sha2-nistp521'; Port = 2229; Bits = 521
+    }
+)
+$PkixAuthKeysPath = $null
+$script:Paths.Run = $WorkingRoot
+$script:Paths.PkixHostKeys = $null
+$script:Paths.PkixChainRoot = $null
+
 try {
     $script:Paths.Run = New-Directory $WorkingRoot
 
@@ -1348,7 +2563,27 @@ try {
 
     Backup-PuTTYRegistry
 
+    # Baseline tests exercise raw SSH algorithms regardless of the user's
+    # pre-existing global X.509 setting. Cleanup restores the original value.
+    $BaselineRegPath = 'HKCU:\Software\SimonTatham\PuTTY'
+    if (-not (Test-Path -LiteralPath $BaselineRegPath)) {
+        New-Item -Path $BaselineRegPath -Force | Out-Null
+    }
+    New-ItemProperty -LiteralPath $BaselineRegPath -Name 'AuthX509' `
+        -PropertyType DWord -Value 0 -Force | Out-Null
+
     $Matrix = New-TestMatrix
+
+    if ($TectiaHost) {
+        if ([string]::IsNullOrWhiteSpace($TectiaUser)) {
+            throw 'TectiaUser is required when TectiaHost is supplied.'
+        }
+        Test-TectiaInteroperability -Server $TectiaHost -Account $TectiaUser `
+            -BasePort $TectiaBasePort -ConfiguredHostKeys $TectiaHostKey
+    }
+    elseif ($TectiaUser -or @($TectiaHostKey).Count -gt 0) {
+        throw 'TectiaHost is required when TectiaUser or TectiaHostKey is supplied.'
+    }
 
     # Test CAPI argument passing on all resolved executables
     $FirstCert = $Matrix.Positive | Select-Object -First 1
@@ -1371,10 +2606,6 @@ try {
     }
 
     # 1. Start the PKIX-SSH Docker container
-    $PkixContainerName = 'puttycac-pkixssh-test'
-    $PkixImageName = 'puttycac/pkixssh-test'
-    $PkixDockerfile = Join-Path $script:State.WorkspaceRoot 'tools\docker\pkixssh\Dockerfile'
-
     # Check Docker availability
     $DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
     if (-not $DockerCmd) { throw 'Docker is not installed or not in PATH.' }
@@ -1419,6 +2650,12 @@ try {
             elseif ($Case.Bits -eq 384) { $AuthKeysLines.Add((Get-X509v3EcdsaSha2Nistp384KeyLine -Certificate $Case.Cert)) }
             elseif ($Case.Bits -eq 521) { $AuthKeysLines.Add((Get-X509v3EcdsaSha2Nistp521KeyLine -Certificate $Case.Cert)) }
         }
+    }
+    if ($Matrix.ChainCase) {
+        # These authorization blobs intentionally contain only the leaf. The
+        # issuing intermediate must arrive from the client during authentication.
+        $AuthKeysLines.Add((Get-X509v3SshRsaKeyLine -Certificate $Matrix.ChainCase.Leaf))
+        $AuthKeysLines.Add((Get-X509v3Rsa2048Sha256KeyLine -Certificate $Matrix.ChainCase.Leaf))
     }
     Set-Content -LiteralPath $PkixAuthKeysPath -Value $AuthKeysLines -Encoding ascii
 
@@ -1476,6 +2713,8 @@ try {
 
     Add-Result -Name 'PKIX-SSH-SETUP' -Status 'Pass' -Detail 'Successfully compiled and started Dockerized PKIX-SSH server for all testings.'
 
+    Install-PkixChainTrust -ChainCase $Matrix.ChainCase
+
     # Configure the server globally once to accept all required key types to avoid rapid SIGHUP restarts
     $AllAcceptedAlgorithms = 'rsa-sha2-512,rsa-sha2-256,ssh-rsa,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,ssh-ed25519'
     Set-AcceptedAlgorithms -CustomAlgorithm $AllAcceptedAlgorithms
@@ -1511,6 +2750,16 @@ try {
         Invoke-PageantAgentTest -Name $AgentTestCase.Name -CertId $AgentTestCase.CertId -HostKeys $HostKeys
     }
 
+    # Exercise the same raw public keys against Dropbear. Unlike PKIX-SSH,
+    # Dropbear is not derived from OpenSSH, so this catches assumptions that
+    # happen to work only within the OpenSSH protocol implementation family.
+    $DropbearCases = @($Matrix.Positive) + @($Pkcs11Matrix)
+    $DropbearUnauthorizedCase = $Matrix.Negative |
+        Where-Object Name -eq 'NEG-UNTRUSTED' |
+        Select-Object -First 1
+    Test-DropbearInteroperability -Cases $DropbearCases `
+        -AgentTestCase $AgentTestCase -UnauthorizedCase $DropbearUnauthorizedCase
+
     # Test -allowanycert functional behavior with an untrusted certificate
     $UntrustedNeg = $Matrix.Negative | Where-Object Name -eq 'NEG-UNTRUSTED' | Select-Object -First 1
     Test-AllowAnyCert -UntrustedCase $UntrustedNeg -HostKeys $HostKeys
@@ -1527,45 +2776,99 @@ try {
             # Enable AuthX509 globally
             New-ItemProperty -LiteralPath $X509RegPath -Name 'AuthX509' -PropertyType DWord -Value 1 -Force | Out-Null
 
-            # 1. Test X.509 Negotiation with both SHA-1 and SHA-256 enabled on the server
+            Test-X509ChainEncoding -ChainCase $Matrix.ChainCase
+            Test-X509ChainAuthentication -ChainCase $Matrix.ChainCase -HostKeys $HostKeys
+            $X509UntrustedCase = $Matrix.Negative |
+                Where-Object Name -eq 'NEG-UNTRUSTED' |
+                Select-Object -First 1
+            Test-WolfSshX509Interoperability -ChainCase $Matrix.ChainCase `
+                -UntrustedCase $X509UntrustedCase
+            Test-AsyncSshX509Interoperability -ChainCase $Matrix.ChainCase `
+                -UntrustedCase $X509UntrustedCase
+
+            # PKIX-SSH 18.x does not recognize id-kp-secureShellClient as a
+            # client-auth EKU. Keep that certificate in the raw-key and Pageant
+            # coverage above, but do not use it for PKIX X.509 interoperability.
+            $X509RsaCases = @($Matrix.Positive | Where-Object {
+                $_.KeyType -eq 'RSA' -and $_.Name -ne 'RSA-2048-SSH-EKU'
+            })
+
+            # 1. Verify compatibility when both RSA X.509 algorithms are enabled.
+            # Do not infer which algorithm won from key size alone; report the
+            # server's debug-log observation when it is available.
             Set-AcceptedAlgorithms -CustomAlgorithm 'x509v3-rsa2048-sha256,x509v3-ssh-rsa'
             Start-Sleep -Milliseconds 300
 
-            foreach ($RsaCase in ($Matrix.Positive | Where-Object KeyType -eq 'RSA')) {
-                if ($RsaCase.Bits -ge 2048) {
-                    # Key size >= 2048 should negotiate x509v3-rsa2048-sha256 (SHA-256)
-                    Invoke-PlinkTest -Name "X509v3-Negotiation-SHA256-$($RsaCase.Name)" -CertId $RsaCase.CertId -HostKeys $HostKeys
-                    Add-Result -Name "PKIX-X509V3-SHA256-$($RsaCase.Name)" -Status 'Pass' -Detail "Successfully authenticated with $($RsaCase.Bits)-bit key (negotiated x509v3-rsa2048-sha256)."
-                } else {
-                    # Key size < 2048 should negotiate x509v3-ssh-rsa (SHA-1)
-                    Invoke-PlinkTest -Name "X509v3-Negotiation-SHA1-$($RsaCase.Name)" -CertId $RsaCase.CertId -HostKeys $HostKeys
-                    Add-Result -Name "PKIX-X509V3-SHA1-$($RsaCase.Name)" -Status 'Pass' -Detail "Successfully authenticated with $($RsaCase.Bits)-bit key (negotiated x509v3-ssh-rsa)."
+            foreach ($RsaCase in $X509RsaCases) {
+                $LogSnapshot = Get-PkixServerLogs
+                Invoke-PlinkTest -Name "X509v3-Negotiation-Dual-$($RsaCase.Name)" -CertId $RsaCase.CertId -HostKeys $HostKeys
+                $ObservedAlgorithm = Get-ObservedX509RsaAlgorithm -LogText (Get-NewPkixServerLogs -Before $LogSnapshot)
+
+                $Detail = if ($ObservedAlgorithm) {
+                    "Authenticated with $($RsaCase.Bits)-bit key while both RSA X.509 algorithms were enabled; the server log recorded $ObservedAlgorithm."
                 }
+                else {
+                    "Authenticated with $($RsaCase.Bits)-bit key while both RSA X.509 algorithms were enabled. Algorithm selection is verified by the exclusive-policy cases below, not inferred here."
+                }
+                Add-Result -Name "PKIX-X509V3-DUAL-$($RsaCase.Name)" -Status 'Pass' -Detail $Detail
             }
 
-            # 2. Test X.509 Negotiation with ONLY x509v3-rsa2048-sha256 enabled on the server
-            # This verifies that keys < 2048 bits are rejected since they cannot upgrade/negotiate to SHA-256
+            # 2. Test with ONLY x509v3-rsa2048-sha256 enabled. A successful
+            # connection is therefore direct evidence of SHA-256 negotiation.
             Set-AcceptedAlgorithms -CustomAlgorithm 'x509v3-rsa2048-sha256'
             Start-Sleep -Milliseconds 300
 
-            foreach ($RsaCase in ($Matrix.Positive | Where-Object KeyType -eq 'RSA')) {
+            foreach ($RsaCase in $X509RsaCases) {
                 if ($RsaCase.Bits -ge 2048) {
-                    # Should succeed
+                    $LogSnapshot = Get-PkixServerLogs
                     Invoke-PlinkTest -Name "X509v3-Negotiation-SHA256-Only-Succeed-$($RsaCase.Name)" -CertId $RsaCase.CertId -HostKeys $HostKeys
-                    Add-Result -Name "PKIX-X509V3-SHA256-Only-Succeed-$($RsaCase.Name)" -Status 'Pass' -Detail "Successfully authenticated with $($RsaCase.Bits)-bit key when server only accepts x509v3-rsa2048-sha256."
+                    $ObservedAlgorithm = Get-ObservedX509RsaAlgorithm -LogText (Get-NewPkixServerLogs -Before $LogSnapshot)
+                    if ($ObservedAlgorithm -and $ObservedAlgorithm -ne 'x509v3-rsa2048-sha256') {
+                        throw "Server log recorded '$ObservedAlgorithm' while configured exclusively for x509v3-rsa2048-sha256."
+                    }
+
+                    $Observation = if ($ObservedAlgorithm) { ' The server debug log recorded the same algorithm.' } else { '' }
+                    Add-Result -Name "PKIX-X509V3-SHA256-Only-Succeed-$($RsaCase.Name)" -Status 'Pass' -Detail "Authenticated with $($RsaCase.Bits)-bit key while the verified server policy accepted only x509v3-rsa2048-sha256.$Observation"
                 } else {
-                    # Should fail/be rejected
-                    try {
-                        Invoke-PlinkTest -Name "X509v3-Negotiation-SHA256-Only-Fail-$($RsaCase.Name)" -CertId $RsaCase.CertId -HostKeys $HostKeys -NoRetry
-                        throw "Expected $($RsaCase.Bits)-bit key to fail x509v3-rsa2048-sha256-only authentication, but it succeeded!"
+                    # A short key must be rejected. Keep the assertion outside any
+                    # catch block so an unexpected success cannot satisfy the test.
+                    $ArgList = @('-batch', '-ssh', '-P', $Port.ToString(), '-l', $UserName) +
+                    ($HostKeys | ForEach-Object { @('-hostkey', $_) }) +
+                    @('-i', $RsaCase.CertId, $HostName, 'whoami')
+                    $Result = Invoke-Native -FilePath $script:Paths.Plink -ArgumentList $ArgList -IgnoreExitCode
+
+                    if ($Result.ExitCode -eq 0) {
+                        throw "Expected $($RsaCase.Bits)-bit key to fail x509v3-rsa2048-sha256-only authentication, but plink exited successfully."
                     }
-                    catch {
-                        Add-Result -Name "X509v3-Negotiation-SHA256-Only-Rejected-$($RsaCase.Name)" -Status 'Pass' -Detail "Successfully rejected too short ($($RsaCase.Bits) bits) RSA key when server only accepts x509v3-rsa2048-sha256."
+
+                    $FailureText = "$($Result.StdOut)`n$($Result.StdErr)"
+                    if ($FailureText -notmatch '(?i)(authenticat|public[ -]?key|publickey)') {
+                        throw "Short-RSA test failed for a reason unrelated to authentication: $FailureText"
                     }
+
+                    Add-Result -Name "X509v3-Negotiation-SHA256-Only-Rejected-$($RsaCase.Name)" -Status 'Pass' -Detail "Server configured exclusively for x509v3-rsa2048-sha256 rejected the too-short $($RsaCase.Bits)-bit RSA key."
                 }
             }
 
-            # 3. Test X.509 ECDSA negotiation variants (SHA-256/384/512)
+            # 3. Advertise generic RSA SHA-256 but only the legacy X.509 RSA
+            # variant. This directly guards against treating rsa-sha2-256 as
+            # permission to use x509v3-rsa2048-sha256.
+            Set-AcceptedAlgorithms -CustomAlgorithm 'rsa-sha2-256,x509v3-ssh-rsa'
+            Start-Sleep -Milliseconds 300
+
+            foreach ($RsaCase in $X509RsaCases) {
+                $LogSnapshot = Get-PkixServerLogs
+                Invoke-PlinkTest -Name "X509v3-Negotiation-SHA1-Only-$($RsaCase.Name)" -CertId $RsaCase.CertId -HostKeys $HostKeys
+                $ObservedAlgorithm = Get-ObservedX509RsaAlgorithm -LogText (Get-NewPkixServerLogs -Before $LogSnapshot)
+                if ($ObservedAlgorithm -and $ObservedAlgorithm -ne 'x509v3-ssh-rsa') {
+                    throw "Server log recorded '$ObservedAlgorithm' while configured exclusively for x509v3-ssh-rsa."
+                }
+
+                $Observation = if ($ObservedAlgorithm) { ' The server debug log recorded the same algorithm.' } else { '' }
+                Add-Result -Name "PKIX-X509V3-SHA1-Only-$($RsaCase.Name)" -Status 'Pass' -Detail "Authenticated with $($RsaCase.Bits)-bit key while generic rsa-sha2-256 was advertised but x509v3-ssh-rsa was the only accepted X.509 RSA algorithm.$Observation"
+            }
+
+            # 4. Test X.509 ECDSA negotiation variants (SHA-256/384/512)
             $X509EcdsaVariants = @(
                 [PSCustomObject]@{ Bits = 256; Algorithm = 'x509v3-ecdsa-sha2-nistp256'; HashName = 'SHA256' }
                 [PSCustomObject]@{ Bits = 384; Algorithm = 'x509v3-ecdsa-sha2-nistp384'; HashName = 'SHA384' }
@@ -1613,15 +2916,18 @@ finally {
     # Stop and remove the Docker container
     $DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
     if ($DockerCmd) {
-        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @('rm', '-f', 'puttycac-pkixssh-test') -IgnoreExitCode | Out-Null
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @('rm', '-f', $PkixContainerName) -IgnoreExitCode | Out-Null
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @('rm', '-f', $WolfSshContainerName) -IgnoreExitCode | Out-Null
+        Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @('rm', '-f', $AsyncSshContainerName) -IgnoreExitCode | Out-Null
     }
 
     # Clean up temporary files
-    if ($PkixAuthKeysPath -and (Test-Path $PkixAuthKeysPath)) { Remove-Item $PkixAuthKeysPath -Force -ErrorAction SilentlyContinue }
-    if ($script:Paths.PkixHostKeys -and (Test-Path $script:Paths.PkixHostKeys)) { Remove-Item $script:Paths.PkixHostKeys -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($PkixAuthKeysPath -and (Test-Path -LiteralPath $PkixAuthKeysPath)) { Remove-Item -LiteralPath $PkixAuthKeysPath -Force -ErrorAction SilentlyContinue }
+    if ($script:Paths.PkixHostKeys -and (Test-Path -LiteralPath $script:Paths.PkixHostKeys)) { Remove-Item -LiteralPath $script:Paths.PkixHostKeys -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($script:Paths.PkixChainRoot -and (Test-Path -LiteralPath $script:Paths.PkixChainRoot)) { Remove-Item -LiteralPath $script:Paths.PkixChainRoot -Force -ErrorAction SilentlyContinue }
 
     Restore-PuTTYRegistry
     Remove-TestCertificates
 
-    Write-Summary 
+    Write-Summary
 }

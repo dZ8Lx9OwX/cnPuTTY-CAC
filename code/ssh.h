@@ -460,14 +460,6 @@ struct RSAKey {
     ssh_key sshk;
 };
 
-#ifdef PUTTY_CAC
-struct x509_ssh_rsa_key {
-    RSAKey rsa;
-    unsigned char *cert_data;
-    size_t cert_len;
-};
-#endif
-
 struct dsa_key {
     mp_int *p, *q, *g, *y, *x;
     ssh_key sshk;
@@ -541,19 +533,13 @@ struct ecdsa_key {
     mp_int *privateKey;
     ssh_key sshk;
 #ifdef PUTTY_CAC
+#define PUTTY_CAC_SSH_TYPES_DEFINED
     char* appid;
     int flags;
     ptrlen publicKeyRaw;
     ptrlen credId;
 #endif
 };
-#ifdef PUTTY_CAC
-struct x509_ssh_ecdsa_key {
-    struct ecdsa_key ecdsa;
-    unsigned char *cert_data;
-    size_t cert_len;
-};
-#endif
 struct eddsa_key {
     const struct ec_curve *curve;
     EdwardsPoint *publicKey;
@@ -1161,6 +1147,9 @@ struct ssh2_userkey {
 
 /* Argon2 password hashing function */
 typedef enum { Argon2d = 0, Argon2i = 1, Argon2id = 2 } Argon2Flavour;
+char *argon2_params_bad(uint32_t mem, uint32_t passes,
+                        uint32_t parallel, uint32_t taglen,
+                        size_t Plen, size_t Slen, size_t Klen, size_t Xlen);
 void argon2(Argon2Flavour, uint32_t mem, uint32_t passes,
             uint32_t parallel, uint32_t taglen,
             ptrlen P, ptrlen S, ptrlen K, ptrlen X, strbuf *out);
@@ -1291,12 +1280,6 @@ extern const ssh_keyalg ssh_ecdsa_nistp256;
 extern const ssh_keyalg ssh_ecdsa_nistp384;
 extern const ssh_keyalg ssh_ecdsa_nistp521;
 #ifdef PUTTY_CAC
-bool x509_cert_subject_public_key(ptrlen cert, ptrlen *spk_out);
-extern const ssh_keyalg ssh_x509v3_ssh_rsa;
-extern const ssh_keyalg ssh_x509v3_rsa2048_sha256;
-extern const ssh_keyalg ssh_x509v3_ecdsa_nistp256;
-extern const ssh_keyalg ssh_x509v3_ecdsa_nistp384;
-extern const ssh_keyalg ssh_x509v3_ecdsa_nistp521;
 extern const ssh_keyalg ssh_ecdsa_nistp256_sk;
 extern const ssh_keyalg ssh_ecdsa_nistp384_sk;
 extern const ssh_keyalg ssh_ecdsa_nistp521_sk;
@@ -1325,6 +1308,7 @@ extern const ssh2_macalg ssh2_aesgcm_mac_ref_poly;
 extern const ssh2_macalg ssh2_aesgcm_mac_clmul;
 extern const ssh2_macalg ssh2_aesgcm_mac_neon;
 extern const ssh_compression_alg ssh_zlib;
+extern const ssh_compression_alg ssh_comp_none;
 
 /* Special constructor: BLAKE2b can be instantiated with any hash
  * length up to 128 bytes */
@@ -1566,6 +1550,8 @@ typedef struct ppk_save_parameters {
 } ppk_save_parameters;
 extern const ppk_save_parameters ppk_save_default_parameters;
 
+char *ppk_params_bad(const ppk_save_parameters *params, bool encrypted,
+                     size_t passphrase_len);
 strbuf *ppk_save_sb(ssh2_userkey *key, const char *passphrase,
                     const ppk_save_parameters *params);
 bool ppk_save_f(const Filename *filename, ssh2_userkey *key,

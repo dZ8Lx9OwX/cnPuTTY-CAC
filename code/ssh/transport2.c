@@ -39,43 +39,6 @@ const static ptrlen kex_strict_s =
  * attack */
 static const char terrapin_weakness[1];
 
-static ssh_compressor *ssh_comp_none_init(void)
-{
-    return NULL;
-}
-static void ssh_comp_none_cleanup(ssh_compressor *handle)
-{
-}
-static ssh_decompressor *ssh_decomp_none_init(void)
-{
-    return NULL;
-}
-static void ssh_decomp_none_cleanup(ssh_decompressor *handle)
-{
-}
-static void ssh_comp_none_block(ssh_compressor *handle,
-                                const unsigned char *block, int len,
-                                unsigned char **outblock, int *outlen,
-                                int minlen)
-{
-}
-static bool ssh_decomp_none_block(ssh_decompressor *handle,
-                                  const unsigned char *block, int len,
-                                  unsigned char **outblock, int *outlen)
-{
-    return false;
-}
-static const ssh_compression_alg ssh_comp_none = {
-    .name = "none",
-    .delayed_name = NULL,
-    .compress_new = ssh_comp_none_init,
-    .compress_free = ssh_comp_none_cleanup,
-    .compress = ssh_comp_none_block,
-    .decompress_new = ssh_decomp_none_init,
-    .decompress_free = ssh_decomp_none_cleanup,
-    .decompress = ssh_decomp_none_block,
-    .text_name = NULL,
-};
 const static ssh_compression_alg *const compressions[] = {
     &ssh_zlib, &ssh_comp_none
 };
@@ -427,6 +390,13 @@ bool ssh2_common_filter_queue(PacketProtocolLayer *ppl)
              * such an illegal EXT_INFO won't have a chance to affect
              * the session before the BPP aborts it anyway.
              */
+#ifdef PUTTY_CAC
+            /* A later EXT_INFO replaces the earlier extension state. */
+            ppl->bpp->ext_info_rsa_sha256_ok = false;
+            ppl->bpp->ext_info_rsa_sha512_ok = false;
+            ppl->bpp->ext_info_x509_rsa_sha256_ok = false;
+#endif
+
             uint32_t nexts = get_uint32(pktin);
             for (uint32_t i = 0; i < nexts && !get_err(pktin); i++) {
                 ptrlen extname = get_string(pktin);
@@ -456,6 +426,11 @@ bool ssh2_common_filter_queue(PacketProtocolLayer *ppl)
                             ppl->bpp->ext_info_rsa_sha256_ok = true;
                         if (ptrlen_eq_string(algname, "rsa-sha2-512"))
                             ppl->bpp->ext_info_rsa_sha512_ok = true;
+#ifdef PUTTY_CAC
+                        if (ptrlen_eq_string(
+                                algname, "x509v3-rsa2048-sha256"))
+                            ppl->bpp->ext_info_x509_rsa_sha256_ok = true;
+#endif
                     }
                 }
             }

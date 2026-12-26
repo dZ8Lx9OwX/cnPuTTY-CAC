@@ -77,7 +77,7 @@ void console_connection_fatal(Seat *seat, const char *msg)
 
 void console_nonfatal(Seat *seat, const char *msg)
 {
-    console_print_error_msg("ERROR", msg);
+    console_print_error_msg("错误", msg);
 }
 
 /*

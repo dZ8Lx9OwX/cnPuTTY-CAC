@@ -1029,9 +1029,9 @@ SeatPromptResult verify_ssh_host_key(
             pds->hk_accept_action, appname);
         if (key && ssh_key_alg(key)->is_certificate) {
             seat_dialog_text_append(
-                text, SDT_PARA, "(Storing this certified key in the cache "
-                "will NOT cause its certification authority to be trusted "
-                "for any other key or host.)");
+                text, SDT_PARA, "(将这个已认证的密钥"
+                "存储在缓存当中,不会让它的认证机构"
+                "对其他任何密钥或主机被信任。");
         }
         seat_dialog_text_append(
             text, SDT_PARA, "如果您只想进行一次连接，"

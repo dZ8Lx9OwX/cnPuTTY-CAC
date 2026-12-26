@@ -2014,48 +2014,76 @@ bool ec_ed_alg_and_curve_by_bits(
 
 #ifdef PUTTY_CAC
 
+#include "cert_common.h"
+
 #define x509v3_base_id(ssh_id) ((ssh_id) + (sizeof("x509v3-") - 1))
 
 static WeierstrassPoint *parse_x509_ecdsa_pubkey(
-    ptrlen cert, const struct ec_curve *curve)
+    ptrlen cert, const char *keyalg, const struct ec_curve *curve)
 {
-    ptrlen spk;
-    if (!x509_cert_subject_public_key(cert, &spk))
+    LPCBYTE spk;
+    size_t spk_len;
+    if (!cert_x509_ecdsa_public_key(
+            keyalg, cert.ptr, cert.len, &spk, &spk_len))
         return NULL;
-    return ecdsa_decode(spk, curve);
+
+    size_t field_len = (curve->fieldBits + 7) / 8;
+    if (spk_len == 0 ||
+        !((spk[0] == 2 || spk[0] == 3) && spk_len == 1 + field_len) &&
+        !(spk[0] == 4 && spk_len == 1 + 2 * field_len))
+        return NULL;
+    return ecdsa_decode(make_ptrlen(spk, spk_len), curve);
 }
 
 static void x509_ecdsa_freekey(ssh_key *key);
 
+static ssh_key *x509_ecdsa_new_priv(
+    const ssh_keyalg *self, ptrlen pub, ptrlen priv)
+{
+    (void)self;
+    (void)pub;
+    (void)priv;
+    return NULL;
+}
+
+static ssh_key *x509_ecdsa_new_priv_openssh(
+    const ssh_keyalg *self, BinarySource *src)
+{
+    (void)self;
+    (void)src;
+    return NULL;
+}
+
+static bool x509_ecdsa_has_private(ssh_key *key)
+{
+    (void)key;
+    return false;
+}
+
 static ssh_key *x509_ecdsa_new_pub(const ssh_keyalg *self, ptrlen pub)
 {
-    BinarySource src[1];
-    BinarySource_BARE_INIT_PL(src, pub);
-
-    if (!ptrlen_eq_string(get_string(src), self->ssh_id))
-        return NULL;
-
-    uint32_t cert_count = get_uint32(src);
-    if (cert_count < 1)
-        return NULL;
-
-    ptrlen cert_pl = get_string(src);
-    if (get_err(src))
+    LPCBYTE public_blob_body, cert;
+    size_t public_blob_body_len, cert_len;
+    if (!cert_parse_x509_public_blob(
+            self->ssh_id, pub.ptr, pub.len,
+            &public_blob_body, &public_blob_body_len,
+            &cert, &cert_len))
         return NULL;
 
     struct x509_ssh_ecdsa_key *xkey = snew(struct x509_ssh_ecdsa_key);
     memset(xkey, 0, sizeof(*xkey));
     xkey->ecdsa.sshk.vt = self;
 
-    xkey->cert_len = cert_pl.len;
+    /* Preserve the complete certificate chain and OCSP section verbatim. */
+    xkey->cert_len = public_blob_body_len;
     xkey->cert_data = snewn(xkey->cert_len, unsigned char);
-    memcpy(xkey->cert_data, cert_pl.ptr, xkey->cert_len);
+    memcpy(xkey->cert_data, public_blob_body, xkey->cert_len);
 
     const struct ecsign_extra *extra = (const struct ecsign_extra *)self->extra;
     xkey->ecdsa.curve = extra->curve();
 
     xkey->ecdsa.publicKey = parse_x509_ecdsa_pubkey(
-        make_ptrlen(xkey->cert_data, xkey->cert_len), xkey->ecdsa.curve);
+        make_ptrlen(cert, cert_len), self->ssh_id, xkey->ecdsa.curve);
     if (!xkey->ecdsa.publicKey) {
         x509_ecdsa_freekey(&xkey->ecdsa.sshk);
         return NULL;
@@ -2084,9 +2112,7 @@ static void x509_ecdsa_public_blob(ssh_key *key, BinarySink *bs)
     struct x509_ssh_ecdsa_key *xkey = container_of(ec, struct x509_ssh_ecdsa_key, ecdsa);
 
     put_stringz(bs, key->vt->ssh_id);
-    put_uint32(bs, 1);
-    put_string(bs, xkey->cert_data, xkey->cert_len);
-    put_uint32(bs, 0);                 /* OCSP response count */
+    put_data(bs, xkey->cert_data, xkey->cert_len);
 }
 
 static void x509_ecdsa_sign(ssh_key *key, ptrlen data,
@@ -2140,13 +2166,13 @@ static bool x509_ecdsa_verify(ssh_key *key, ptrlen sig, ptrlen data)
         return false;
 
     ptrlen sigstr = get_string(src);
-    if (get_err(src))
+    if (get_err(src) || get_avail(src) != 0)
         return false;
     BinarySource_BARE_INIT_PL(src, sigstr);
 
     mp_int *r = get_mp_ssh2(src);
     mp_int *s = get_mp_ssh2(src);
-    if (get_err(src)) {
+    if (get_err(src) || get_avail(src) != 0) {
         mp_free(r);
         mp_free(s);
         return false;
@@ -2173,7 +2199,12 @@ static bool x509_ecdsa_verify(ssh_key *key, ptrlen sig, ptrlen data)
     WeierstrassPoint *u1Gu2H = ecc_weierstrass_add_general(u1G, u2H);
     ecc_weierstrass_point_free(u1G);
     ecc_weierstrass_point_free(u2H);
-    invalid |= ecc_weierstrass_is_identity(u1Gu2H);
+    if (ecc_weierstrass_is_identity(u1Gu2H)) {
+        ecc_weierstrass_point_free(u1Gu2H);
+        mp_free(r);
+        mp_free(s);
+        return false;
+    }
 
     mp_int *rx;
     ecc_weierstrass_get_affine(u1Gu2H, &rx, NULL);
@@ -2207,7 +2238,7 @@ static int x509_ecdsa_pubkey_bits(const ssh_keyalg *self, ptrlen pub)
     if (!sshk)
         return -1;
     struct ecdsa_key *ek = container_of(sshk, struct ecdsa_key, sshk);
-    int ret = ek->curve->fieldBytes * 8;
+    int ret = ek->curve->fieldBits;
     x509_ecdsa_freekey(sshk);
     return ret;
 }
@@ -2220,8 +2251,8 @@ static char *x509_ecdsa_alg_desc(const ssh_keyalg *self)
 
 const ssh_keyalg ssh_x509v3_ecdsa_nistp256 = {
     .new_pub = x509_ecdsa_new_pub,
-    .new_priv = NULL,
-    .new_priv_openssh = NULL,
+    .new_priv = x509_ecdsa_new_priv,
+    .new_priv_openssh = x509_ecdsa_new_priv_openssh,
     .freekey = x509_ecdsa_freekey,
     .invalid = ec_signkey_invalid,
     .sign = x509_ecdsa_sign,
@@ -2229,7 +2260,7 @@ const ssh_keyalg ssh_x509v3_ecdsa_nistp256 = {
     .public_blob = x509_ecdsa_public_blob,
     .private_blob = NULL,
     .openssh_blob = NULL,
-    .has_private = ecdsa_has_private,
+    .has_private = x509_ecdsa_has_private,
     .cache_str = x509_ecdsa_cache_str,
     .components = x509_ecdsa_components,
     .base_key = nullkey_base_key,
@@ -2237,7 +2268,7 @@ const ssh_keyalg ssh_x509v3_ecdsa_nistp256 = {
     .supported_flags = nullkey_supported_flags,
     .alternate_ssh_id = nullkey_alternate_ssh_id,
     .alg_desc = x509_ecdsa_alg_desc,
-    .variable_size = nullkey_variable_size_yes,
+    .variable_size = nullkey_variable_size_no,
     .ssh_id = "x509v3-ecdsa-sha2-nistp256",
     .cache_id = "x509v3-ecdsa-sha2-nistp256",
     .extra = &sign_extra_nistp256,
@@ -2245,8 +2276,8 @@ const ssh_keyalg ssh_x509v3_ecdsa_nistp256 = {
 
 const ssh_keyalg ssh_x509v3_ecdsa_nistp384 = {
     .new_pub = x509_ecdsa_new_pub,
-    .new_priv = NULL,
-    .new_priv_openssh = NULL,
+    .new_priv = x509_ecdsa_new_priv,
+    .new_priv_openssh = x509_ecdsa_new_priv_openssh,
     .freekey = x509_ecdsa_freekey,
     .invalid = ec_signkey_invalid,
     .sign = x509_ecdsa_sign,
@@ -2254,7 +2285,7 @@ const ssh_keyalg ssh_x509v3_ecdsa_nistp384 = {
     .public_blob = x509_ecdsa_public_blob,
     .private_blob = NULL,
     .openssh_blob = NULL,
-    .has_private = ecdsa_has_private,
+    .has_private = x509_ecdsa_has_private,
     .cache_str = x509_ecdsa_cache_str,
     .components = x509_ecdsa_components,
     .base_key = nullkey_base_key,
@@ -2262,7 +2293,7 @@ const ssh_keyalg ssh_x509v3_ecdsa_nistp384 = {
     .supported_flags = nullkey_supported_flags,
     .alternate_ssh_id = nullkey_alternate_ssh_id,
     .alg_desc = x509_ecdsa_alg_desc,
-    .variable_size = nullkey_variable_size_yes,
+    .variable_size = nullkey_variable_size_no,
     .ssh_id = "x509v3-ecdsa-sha2-nistp384",
     .cache_id = "x509v3-ecdsa-sha2-nistp384",
     .extra = &sign_extra_nistp384,
@@ -2270,8 +2301,8 @@ const ssh_keyalg ssh_x509v3_ecdsa_nistp384 = {
 
 const ssh_keyalg ssh_x509v3_ecdsa_nistp521 = {
     .new_pub = x509_ecdsa_new_pub,
-    .new_priv = NULL,
-    .new_priv_openssh = NULL,
+    .new_priv = x509_ecdsa_new_priv,
+    .new_priv_openssh = x509_ecdsa_new_priv_openssh,
     .freekey = x509_ecdsa_freekey,
     .invalid = ec_signkey_invalid,
     .sign = x509_ecdsa_sign,
@@ -2279,7 +2310,7 @@ const ssh_keyalg ssh_x509v3_ecdsa_nistp521 = {
     .public_blob = x509_ecdsa_public_blob,
     .private_blob = NULL,
     .openssh_blob = NULL,
-    .has_private = ecdsa_has_private,
+    .has_private = x509_ecdsa_has_private,
     .cache_str = x509_ecdsa_cache_str,
     .components = x509_ecdsa_components,
     .base_key = nullkey_base_key,
@@ -2287,7 +2318,7 @@ const ssh_keyalg ssh_x509v3_ecdsa_nistp521 = {
     .supported_flags = nullkey_supported_flags,
     .alternate_ssh_id = nullkey_alternate_ssh_id,
     .alg_desc = x509_ecdsa_alg_desc,
-    .variable_size = nullkey_variable_size_yes,
+    .variable_size = nullkey_variable_size_no,
     .ssh_id = "x509v3-ecdsa-sha2-nistp521",
     .cache_id = "x509v3-ecdsa-sha2-nistp521",
     .extra = &sign_extra_nistp521,

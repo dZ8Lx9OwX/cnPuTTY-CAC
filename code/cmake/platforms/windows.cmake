@@ -173,7 +173,7 @@ endif()
 
 set(platform_libraries
   advapi32.lib comdlg32.lib gdi32.lib imm32.lib
-  ole32.lib shell32.lib shlwapi.lib user32.lib ws2_32.lib kernel32.lib)
+  ole32.lib shell32.lib user32.lib ws2_32.lib kernel32.lib)
 
 # Generate link maps
 if(PUTTY_LINK_MAPS)
@@ -208,6 +208,6 @@ if(PUTTY_CAC)
   set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} /Oi /Gy /GL /wd4789")
   set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /Oi /Gy /GL")
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /wd4244 /wd4267 /wd4018 /wd4146 /wd4293 /wd4090")
-  set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} /OPT:ICF /OPT:REF /LTCG /DELAYLOAD:webauthn.dll")
+  set(CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE} /OPT:ICF /OPT:REF /LTCG /DELAYLOAD:webauthn.dll /ignore:4075 /ignore:4199")
   set(CMAKE_STATIC_LINKER_FLAGS_RELEASE "${CMAKE_STATIC_LINKER_FLAGS_RELEASE} /LTCG")
 endif()
