@@ -238,6 +238,27 @@ BOOL cert_x509_ecdsa_public_key(LPCSTR szKeyAlg,
 			0x06, pCurveOid, iCurveOidLen);
 }
 
+static WeierstrassPoint *cert_decode_nist_point(const struct ec_curve *curve, LPCBYTE data, size_t len)
+{
+	const size_t bytes = curve->fieldBytes;
+	if (len != 1 + 2 * bytes || data[0] != 0x04) return NULL;
+
+	// Check the coordinate ranges before importing them into the curve's field.
+	mp_int *x = mp_from_bytes_be(make_ptrlen(data + 1, bytes));
+	mp_int *y = mp_from_bytes_be(make_ptrlen(data + 1 + bytes, bytes));
+	WeierstrassPoint *point = NULL;
+	if (!mp_cmp_hs(x, curve->p) && !mp_cmp_hs(y, curve->p))
+		point = ecc_weierstrass_point_new(curve->w.wc, x, y);
+	mp_free(x);
+	mp_free(y);
+	if (point && !ecc_weierstrass_point_valid(point))
+	{
+		ecc_weierstrass_point_free(point);
+		return NULL;
+	}
+	return point;
+}
+
 static BOOL cert_der_positive_integer(LPCBYTE pValue, size_t iValueLen,
 	LPCBYTE* ppInteger, size_t* piIntegerLen)
 {
@@ -472,15 +493,20 @@ static BOOL cert_build_x509_public_blob_body(
 	return TRUE;
 }
 
-// RFC 9881 identifies the parameter set in the OID. Parameters must be absent.
+// FIPS 204, Table 2 lists ML-DSA public key and signature sizes in bytes.
+enum { MLDSA87_PUBLIC = 2592, MLDSA87_SIG = 4627, P384_POINT = 97 };
+
+// The composite signature limit includes up to 104 bytes of DER for P-384.
 static const cert_mldsa_params mldsa_sets[] = {
 	{ "2.16.840.1.101.3.4.3.17", 1312, 2420, &ssh_mldsa_44, &ssh_x509v3_mldsa_44 },
 	{ "2.16.840.1.101.3.4.3.18", 1952, 3309, &ssh_mldsa_65, &ssh_x509v3_mldsa_65 },
-	{ "2.16.840.1.101.3.4.3.19", 2592, 4627, &ssh_mldsa_87, &ssh_x509v3_mldsa_87 },
+	{ "2.16.840.1.101.3.4.3.19", MLDSA87_PUBLIC, MLDSA87_SIG, &ssh_mldsa_87, &ssh_x509v3_mldsa_87 },
+	{ "1.3.6.1.5.5.7.6.49", MLDSA87_PUBLIC + P384_POINT, MLDSA87_SIG + 104, &ssh_mldsa87_p384, NULL },
 };
 
 const cert_mldsa_params *cert_mldsa_by_alg(const ssh_keyalg *alg)
 {
+	if (!alg) return NULL;
 	for (size_t i = 0; i < lenof(mldsa_sets); i++)
 	{
 		const cert_mldsa_params *set = &mldsa_sets[i];
@@ -494,16 +520,31 @@ const cert_mldsa_params *cert_mldsa_by_name(LPCSTR name)
 	return cert_mldsa_by_alg(find_pubkey_alg(name));
 }
 
+static bool mldsa87_p384_point_valid(LPCBYTE data)
+{
+	const struct ec_curve *curve;
+	const ssh_keyalg *alg;
+	if (!ec_nist_alg_and_curve_by_bits(384, &curve, &alg)) return false;
+	WeierstrassPoint *point = cert_decode_nist_point(curve, data, P384_POINT);
+	if (!point) return false;
+	ecc_weierstrass_point_free(point);
+	return true;
+}
+
 static const cert_mldsa_params *mldsa_cert_params(PCCERT_CONTEXT cert)
 {
+	// RFC 9881 identifies the parameter set in the OID. Parameters must be absent.
 	const CERT_PUBLIC_KEY_INFO *info = &cert->pCertInfo->SubjectPublicKeyInfo;
 	if (info->Algorithm.Parameters.cbData || info->PublicKey.cUnusedBits) return NULL;
 
 	for (size_t i = 0; i < lenof(mldsa_sets); i++)
 	{
 		const cert_mldsa_params *set = &mldsa_sets[i];
-		if (!strcmp(info->Algorithm.pszObjId, set->oid) && info->PublicKey.cbData == set->public_len)
-			return set;
+		if (strcmp(info->Algorithm.pszObjId, set->oid) || info->PublicKey.cbData != set->public_len)
+			continue;
+		if (set->raw == &ssh_mldsa87_p384 && !mldsa87_p384_point_valid(info->PublicKey.pbData + MLDSA87_PUBLIC))
+			return NULL;
+		return set;
 	}
 	return NULL;
 }
@@ -520,12 +561,12 @@ static ssh_key *mldsa_key(const ssh_keyalg *alg, ptrlen pub, ptrlen body)
 static struct ssh2_userkey *cert_mldsa_load(LPCSTR selector, PCCERT_CONTEXT cert, HCERTSTORE store, BOOL x509)
 {
 	const cert_mldsa_params *set = mldsa_cert_params(cert);
-	if (!set) return NULL;
+	if (!set || (set->raw == &ssh_mldsa87_p384 && !cert_is_capipath(selector))) return NULL;
 
 	// Keep the signing key in the provider and preserve the optional chain.
 	BYTE *body = NULL;
 	size_t len = 0;
-	x509 = x509 && cert_build_x509_public_blob_body(cert, store, &body, &len);
+	x509 = x509 && set->x509 && cert_build_x509_public_blob_body(cert, store, &body, &len);
 
 	const CRYPT_BIT_BLOB *pub = &cert->pCertInfo->SubjectPublicKeyInfo.PublicKey;
 	ssh2_userkey *userkey = snew(ssh2_userkey);
@@ -545,7 +586,19 @@ static ssh_key *mldsa_new_pub(const ssh_keyalg *alg, ptrlen blob)
 		BinarySource_BARE_INIT_PL(src, blob);
 		if (!ptrlen_eq_string(get_string(src), alg->ssh_id)) return NULL;
 		ptrlen pub = get_string(src);
-		if (get_err(src) || get_avail(src) || pub.len != set->public_len) return NULL;
+		if (get_err(src) || get_avail(src)) return NULL;
+		if (alg == &ssh_mldsa87_p384)
+		{
+			// SSH prefixes the uncompressed point with a length. CNG concatenates it directly.
+			const BYTE *p = pub.ptr;
+			if (pub.len != set->public_len + 4 || GET_32BIT_MSB_FIRST(p + MLDSA87_PUBLIC) != P384_POINT ||
+				!mldsa87_p384_point_valid(p + MLDSA87_PUBLIC + 4)) return NULL;
+			BYTE native[MLDSA87_PUBLIC + P384_POINT];
+			memcpy(native, p, MLDSA87_PUBLIC);
+			memcpy(native + MLDSA87_PUBLIC, p + MLDSA87_PUBLIC + 4, P384_POINT);
+			return mldsa_key(alg, make_ptrlen(native, sizeof(native)), make_ptrlen(NULL, 0));
+		}
+		if (pub.len != set->public_len) return NULL;
 		return mldsa_key(alg, pub, make_ptrlen(NULL, 0));
 	}
 
@@ -577,8 +630,53 @@ static void mldsa_public_blob(ssh_key *sshk, BinarySink *bs)
 	put_stringz(bs, sshk->vt->ssh_id);
 	if (key->cert_body)
 		put_datapl(bs, ptrlen_from_strbuf(key->cert_body));
+	else if (sshk->vt == &ssh_mldsa87_p384)
+	{
+		put_uint32(bs, MLDSA87_PUBLIC + 4 + P384_POINT);
+		put_data(bs, key->public_key->u, MLDSA87_PUBLIC);
+		put_string(bs, key->public_key->u + MLDSA87_PUBLIC, P384_POINT);
+	}
 	else
 		put_stringpl(bs, ptrlen_from_strbuf(key->public_key));
+}
+
+// DER integers and SSH mpints have identical signed contents. Only their framing differs.
+static strbuf *mldsa87_p384_signature(ptrlen sig, bool to_ssh)
+{
+	BinarySource src[1];
+	BinarySource_BARE_INIT_PL(src, sig);
+	ptrlen ml = get_data(src, MLDSA87_SIG), parts[2];
+	if (to_ssh)
+	{
+		if (get_byte(src) != 0x30) return NULL;
+		size_t len = get_byte(src);
+		if (len != get_avail(src)) return NULL;
+	}
+	for (size_t i = 0; i < 2; i++)
+	{
+		if (to_ssh && get_byte(src) != 0x02) return NULL;
+		parts[i] = to_ssh ? get_pstring(src) : get_string(src);
+		LPCBYTE value;
+		size_t len;
+		if (get_err(src) || !cert_der_positive_integer(parts[i].ptr, parts[i].len, &value, &len) || len > 48)
+			return NULL;
+	}
+	if (get_avail(src)) return NULL;
+
+	strbuf *out = strbuf_new();
+	put_datapl(out, ml);
+	if (!to_ssh)
+	{
+		put_byte(out, 0x30);
+		put_byte(out, (BYTE)(4 + parts[0].len + parts[1].len));
+	}
+	for (size_t i = 0; i < 2; i++)
+	{
+		if (to_ssh) put_uint32(out, (DWORD)parts[i].len);
+		else put_uint16(out, 0x0200 | (BYTE)parts[i].len);
+		put_datapl(out, parts[i]);
+	}
+	return out;
 }
 
 static bool mldsa_verify(ssh_key *sshk, ptrlen signature, ptrlen data)
@@ -589,17 +687,22 @@ static bool mldsa_verify(ssh_key *sshk, ptrlen signature, ptrlen data)
 	BinarySource_BARE_INIT_PL(src, signature);
 	if (!ptrlen_eq_string(get_string(src), set->raw->ssh_id)) return false;
 	ptrlen sig = get_string(src);
-	if (get_err(src) || get_avail(src) || sig.len != set->signature_len || data.len > MAXDWORD) return false;
+	if (get_err(src) || get_avail(src) || data.len > MAXDWORD) return false;
+	bool composite = sshk->vt == &ssh_mldsa87_p384;
+	if (!composite && sig.len != set->signature_len) return false;
 
-	// Pure ML-DSA signs the original message with an empty context.
+	// CNG verifies the original SSH message, including both components for composite keys.
 	CERT_PUBLIC_KEY_INFO info = { 0 };
 	info.Algorithm.pszObjId = (LPSTR)set->oid;
 	info.PublicKey.pbData = key->public_key->u;
 	info.PublicKey.cbData = set->public_len;
 	BCRYPT_KEY_HANDLE handle = NULL;
 	if (!CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING, &info, 0, NULL, &handle)) return false;
-	bool valid = BCryptVerifySignature(handle, NULL, (PUCHAR)data.ptr, (ULONG)data.len,
+	strbuf *native = composite ? mldsa87_p384_signature(sig, false) : NULL;
+	if (native) sig = ptrlen_from_strbuf(native);
+	bool valid = (!composite || native) && BCryptVerifySignature(handle, NULL, (PUCHAR)data.ptr, (ULONG)data.len,
 		(PUCHAR)sig.ptr, (ULONG)sig.len, 0) == 0;
+	if (native) strbuf_free(native);
 	BCryptDestroyKey(handle);
 	return valid;
 }
@@ -609,6 +712,7 @@ static int mldsa_pubkey_bits(const ssh_keyalg *alg, ptrlen blob)
 	ssh_key *key = mldsa_new_pub(alg, blob);
 	if (!key) return -1;
 	mldsa_free(key);
+	if (alg == &ssh_mldsa87_p384) return 640;
 	const cert_mldsa_params *set = alg->extra;
 	return 8 * set->public_len;
 }
@@ -630,6 +734,7 @@ static key_components *mldsa_components(ssh_key *sshk)
 
 static char *mldsa_desc(const ssh_keyalg *alg)
 {
+	if (alg == &ssh_mldsa87_p384) return dupstr("ML-DSA-87 + P-384");
 	const cert_mldsa_params *set = alg->extra;
 	return dupprintf("ML-DSA-%s%s", set->raw->ssh_id + strlen("ssh-mldsa-"), alg == set->x509 ? " (X.509v3)" : "");
 }
@@ -668,6 +773,7 @@ static char *mldsa_invalid(ssh_key *key, unsigned flags)
 const ssh_keyalg ssh_mldsa_44 = MLDSA_ALG("ssh-mldsa-44", 0);
 const ssh_keyalg ssh_mldsa_65 = MLDSA_ALG("ssh-mldsa-65", 1);
 const ssh_keyalg ssh_mldsa_87 = MLDSA_ALG("ssh-mldsa-87", 2);
+const ssh_keyalg ssh_mldsa87_p384 = MLDSA_ALG(SSH_MLDSA87_P384, 3);
 const ssh_keyalg ssh_x509v3_mldsa_44 = MLDSA_ALG("x509v3-mldsa-44", 0);
 const ssh_keyalg ssh_x509v3_mldsa_65 = MLDSA_ALG("x509v3-mldsa-65", 1);
 const ssh_keyalg ssh_x509v3_mldsa_87 = MLDSA_ALG("x509v3-mldsa-87", 2);
@@ -676,10 +782,11 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 	LPCSTR szCert, PCERT_CONTEXT pCertContext, HCERTSTORE hCertStore,
 	BOOL bAttemptX509)
 {
-	struct ssh2_userkey* pUserKey = NULL;
+	ssh_key *publicKey = NULL;
+
 	/* FIDO certificates are synthetic containers, not RFC 6187 identities. */
-	bAttemptX509 = bAttemptX509 && !cert_is_fidopath(szCert);
-	bAttemptX509 = bAttemptX509 && pCertContext->pCertInfo->dwVersion == CERT_V3 &&
+	BOOL fido = cert_is_fidopath(szCert);
+	bAttemptX509 = bAttemptX509 && !fido && pCertContext->pCertInfo->dwVersion == CERT_V3 &&
 		cert_check_x509_usage(pCertContext, NULL);
 
 	// get a convenience pointer to the algorithm identifier
@@ -694,10 +801,8 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 	{
 		DWORD cbPublicKeyBlob = 0;
 		LPBYTE pbPublicKeyBlob = NULL;
-		if (CryptDecodeObject(X509_ASN_ENCODING, RSA_CSP_PUBLICKEYBLOB, pPubKey->pbData,
-			pPubKey->cbData, 0, NULL, &cbPublicKeyBlob) != FALSE && cbPublicKeyBlob != 0 &&
-			CryptDecodeObject(X509_ASN_ENCODING, RSA_CSP_PUBLICKEYBLOB, pPubKey->pbData,
-				pPubKey->cbData, 0, pbPublicKeyBlob = malloc(cbPublicKeyBlob), &cbPublicKeyBlob) != FALSE)
+		if (CryptDecodeObjectEx(X509_ASN_ENCODING, RSA_CSP_PUBLICKEYBLOB, pPubKey->pbData,
+			pPubKey->cbData, CRYPT_DECODE_ALLOC_FLAG, NULL, &pbPublicKeyBlob, &cbPublicKeyBlob))
 		{
 			unsigned char* pCertData = NULL;
 			size_t iCertDataLen = 0;
@@ -714,58 +819,43 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 				xkey = snew(struct x509_ssh_rsa_key);
 				*xkey = (struct x509_ssh_rsa_key){0};
 				rsa = &xkey->rsa;
-				rsa->sshk.vt = find_pubkey_alg("x509v3-ssh-rsa");
+				rsa->sshk.vt = &ssh_x509v3_ssh_rsa;
 				xkey->cert_data = pCertData;
 				xkey->cert_len = iCertDataLen;
 			} else {
 				rsa = snew(struct RSAKey);
 				*rsa = (struct RSAKey){0};
-				rsa->sshk.vt = find_pubkey_alg("ssh-rsa");
+				rsa->sshk.vt = &ssh_rsa;
 			}
 
 			RSAPUBKEY* pPublicKey = (RSAPUBKEY*)(pbPublicKeyBlob + sizeof(BLOBHEADER));
 			rsa->bits = pPublicKey->bitlen;
 			rsa->bytes = pPublicKey->bitlen / 8;
 			rsa->exponent = mp_from_integer(pPublicKey->pubexp);
-			cert_reverse_array((BYTE*)(pPublicKey)+sizeof(RSAPUBKEY), rsa->bytes);
-			rsa->modulus = mp_from_bytes_be(make_ptrlen((BYTE*)(pPublicKey)+sizeof(RSAPUBKEY), rsa->bytes));
+			rsa->modulus = mp_from_bytes_le(make_ptrlen(pPublicKey + 1, rsa->bytes));
 			rsa->comment = dupstr(szCert);
-			/* Provider-backed keys have no exportable private components. */
-			rsa->private_exponent = NULL;
-			rsa->p = NULL;
-			rsa->q = NULL;
-			rsa->iqmp = NULL;
 
-			// fill out the user key
-			pUserKey = snew(struct ssh2_userkey);
-			pUserKey->key = &rsa->sshk;
-			pUserKey->comment = dupstr(szCert);
+			publicKey = &rsa->sshk;
 		}
 
-		if (pbPublicKeyBlob != NULL) free(pbPublicKeyBlob);
+		LocalFree(pbPublicKeyBlob);
 	}
 
 	// Handle EDDSA Keys
-	else if (cert_is_fidopath(szCert) && strcmp(sAlgoId, szOID_ECC_PUBLIC_KEY) == 0 && strcmp(sSigAlgId, szOID_ED25519) == 0)
+	else if (fido && !strcmp(sAlgoId, szOID_ECC_PUBLIC_KEY) && !strcmp(sSigAlgId, szOID_ED25519))
 	{
-		int iKeyLength = 256;
 		const int iKeyBytes = 32;
-		if (pPubKey->cbData < 1 + 2 * iKeyBytes || pPubKey->pbData[0] != 0x04) return NULL;
+		if (pPubKey->cbData != 1 + 2 * iKeyBytes || pPubKey->pbData[0] != 0x04) return NULL;
 		LPBYTE pPubKeyData = &pPubKey->pbData[1];
 
-		// create eddsa struture to hold our key params
-		struct eddsa_key* ec = snew(struct eddsa_key);
+		// FIDO stores the Ed25519 encoding in the first coordinate of a synthetic certificate.
+		const struct ec_curve *curve;
+		const ssh_keyalg *alg;
+		if (!ec_ed_alg_and_curve_by_bits(256, &curve, &alg)) return NULL;
+		struct eddsa_key *ec = snew(struct eddsa_key);
 		*ec = (struct eddsa_key){0};
-		ec_ed_alg_and_curve_by_bits(iKeyLength, &(ec->curve), &(ec->sshk.vt));
-		/* The FIDO provider performs signing; no private scalar is exportable. */
-		ec->privateKey = NULL;
-
-		// translate v-tables for fido keys
-		if (cert_is_fidopath(szCert))
-		{
-			if (ec->sshk.vt == &ssh_ecdsa_ed25519) ec->sshk.vt = &ssh_ecdsa_ed25519_sk;
-			ec->appid = dupstr(IDEN_SPLIT(szCert));
-		}
+		ec->curve = curve;
+		ec->sshk.vt = &ssh_ecdsa_ed25519_sk;
 
 		// calculate public key
 		mp_int* y = mp_from_bytes_le(make_ptrlen(pPubKeyData, iKeyBytes));
@@ -773,11 +863,14 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 		mp_set_bit(y, ec->curve->fieldBytes * 8 - 1, 0);
 		ec->publicKey = ecc_edwards_point_new_from_y(ec->curve->e.ec, y, desired_x_parity);
 		mp_free(y);
+		if (!ec->publicKey)
+		{
+			sfree(ec);
+			return NULL;
+		}
+		ec->appid = dupstr(IDEN_SPLIT(szCert));
 
-		// fill out the user key
-		pUserKey = snew(struct ssh2_userkey);
-		pUserKey->key = &ec->sshk;
-		pUserKey->comment = dupstr(szCert);
+		publicKey = &ec->sshk;
 	}
 
 	// Handle ECDSA Keys
@@ -785,41 +878,48 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 	{
 		// Validate the SPKI and select the exact named NIST curve.
 		BCRYPT_KEY_HANDLE hBCryptKey = NULL;
-		if (CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING, _ADDRESSOF(pCertContext->pCertInfo->SubjectPublicKeyInfo), 0, NULL, &hBCryptKey) == FALSE) return NULL;
+		if (!CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING,
+			&pCertContext->pCertInfo->SubjectPublicKeyInfo, 0, NULL, &hBCryptKey))
+			return NULL;
 		BCryptDestroyKey(hBCryptKey);
 
-		LPCSTR sX509Alg = NULL;
-		LPCBYTE pEncodedPoint = NULL;
-		size_t iEncodedPointLen = 0;
-		DWORD iKeyLength = 0;
-		if (cert_x509_ecdsa_public_key("x509v3-ecdsa-sha2-nistp256", pCertContext->pbCertEncoded,
-			pCertContext->cbCertEncoded, &pEncodedPoint, &iEncodedPointLen))
+		// An uncompressed point has a one-byte prefix and two fixed-width coordinates.
+		DWORD iKeyLength;
+		const ssh_keyalg *x509Alg, *fidoAlg;
+		switch (pPubKey->cbData)
 		{
-			sX509Alg = "x509v3-ecdsa-sha2-nistp256";
+		case 1 + 2 * 32:
 			iKeyLength = 256;
-		}
-		else if (cert_x509_ecdsa_public_key("x509v3-ecdsa-sha2-nistp384", pCertContext->pbCertEncoded,
-			pCertContext->cbCertEncoded, &pEncodedPoint, &iEncodedPointLen))
-		{
-			sX509Alg = "x509v3-ecdsa-sha2-nistp384";
+			x509Alg = &ssh_x509v3_ecdsa_nistp256;
+			fidoAlg = &ssh_ecdsa_nistp256_sk;
+			break;
+		case 1 + 2 * 48:
 			iKeyLength = 384;
-		}
-		else if (cert_x509_ecdsa_public_key("x509v3-ecdsa-sha2-nistp521", pCertContext->pbCertEncoded,
-			pCertContext->cbCertEncoded, &pEncodedPoint, &iEncodedPointLen))
-		{
-			sX509Alg = "x509v3-ecdsa-sha2-nistp521";
+			x509Alg = &ssh_x509v3_ecdsa_nistp384;
+			fidoAlg = &ssh_ecdsa_nistp384_sk;
+			break;
+		case 1 + 2 * 66:
 			iKeyLength = 521;
-		}
-		else
-		{
+			x509Alg = &ssh_x509v3_ecdsa_nistp521;
+			fidoAlg = &ssh_ecdsa_nistp521_sk;
+			break;
+		default:
 			return NULL;
 		}
 
-		const size_t iKeyBytes = (iKeyLength + 7) / 8;
-		if (iEncodedPointLen != 1 + 2 * iKeyBytes || pEncodedPoint[0] != 0x04)
-		{
+		// Check the named curve OID against the length of the uncompressed point.
+		LPCBYTE pEncodedPoint;
+		size_t iEncodedPointLen;
+		if (!cert_x509_ecdsa_public_key(x509Alg->ssh_id, pCertContext->pbCertEncoded,
+			pCertContext->cbCertEncoded, &pEncodedPoint, &iEncodedPointLen))
 			return NULL;
-		}
+
+		// Validate the public point before allocating its provider-specific wrapper.
+		const struct ec_curve *curve;
+		const ssh_keyalg *alg;
+		if (!ec_nist_alg_and_curve_by_bits(iKeyLength, &curve, &alg)) return NULL;
+		WeierstrassPoint *point = cert_decode_nist_point(curve, pEncodedPoint, iEncodedPointLen);
+		if (!point) return NULL;
 
 		unsigned char* pCertData = NULL;
 		size_t iCertDataLen = 0;
@@ -828,74 +928,40 @@ static struct ssh2_userkey* cert_get_ssh_userkey(
 			bAttemptX509 = FALSE;
 		}
 
-		struct ecdsa_key* ec;
-		struct x509_ssh_ecdsa_key* xkey = NULL;
-		if (bAttemptX509) {
-			xkey = snew(struct x509_ssh_ecdsa_key);
-			*xkey = (struct x509_ssh_ecdsa_key){0};
-			ec = &xkey->ecdsa;
-			ec->sshk.vt = find_pubkey_alg(sX509Alg);
-			const ssh_keyalg *dummy_alg;
-			ec_nist_alg_and_curve_by_bits(iKeyLength, &(ec->curve), &dummy_alg);
+		struct ecdsa_key *ec;
+		if (bAttemptX509)
+		{
+			struct x509_ssh_ecdsa_key *xkey = snew(struct x509_ssh_ecdsa_key);
 			xkey->cert_data = pCertData;
 			xkey->cert_len = iCertDataLen;
-		} else {
+			ec = &xkey->ecdsa;
+			alg = x509Alg;
+		}
+		else
+		{
 			ec = snew(struct ecdsa_key);
-			*ec = (struct ecdsa_key){0};
-			ec_nist_alg_and_curve_by_bits(iKeyLength, &(ec->curve), &(ec->sshk.vt));
-		}
-		if (ec->sshk.vt == NULL) {
-			if (xkey) {
-				sfree(xkey->cert_data);
-				sfree(xkey);
-			} else {
-				sfree(ec);
-			}
-			return NULL;
-		}
-		/* CAPI/PKCS/FIDO providers do not expose the private scalar. */
-		ec->privateKey = NULL;
-
-		// translate v-tables for fido keys
-		if (cert_is_fidopath(szCert))
-		{
-			if (ec->sshk.vt == &ssh_ecdsa_nistp256) ec->sshk.vt = &ssh_ecdsa_nistp256_sk;
-			if (ec->sshk.vt == &ssh_ecdsa_nistp384) ec->sshk.vt = &ssh_ecdsa_nistp384_sk;
-			if (ec->sshk.vt == &ssh_ecdsa_nistp521) ec->sshk.vt = &ssh_ecdsa_nistp521_sk;
-			ec->appid = dupstr(IDEN_SPLIT(szCert));
+			if (fido) alg = fidoAlg;
 		}
 
-		// calculate public key
-		LPCBYTE pPubKeyData = pEncodedPoint + 1;
-		mp_int* x = mp_from_bytes_be(make_ptrlen(pPubKeyData, iKeyBytes));
-		mp_int* y = mp_from_bytes_be(make_ptrlen(pPubKeyData + iKeyBytes, iKeyBytes));
-		ec->publicKey = ecc_weierstrass_point_new(ec->curve->w.wc, x, y);
-		mp_free(x);
-		mp_free(y);
-		if (ec->publicKey == NULL || !ecc_weierstrass_point_valid(ec->publicKey))
-		{
-			if (ec->publicKey != NULL)
-				ecc_weierstrass_point_free(ec->publicKey);
-			if (xkey) {
-				sfree(xkey->cert_data);
-				sfree(xkey);
-			} else {
-				sfree(ec);
-			}
-			return NULL;
-		}
+		*ec = (struct ecdsa_key){0};
+		ec->sshk.vt = alg;
+		ec->curve = curve;
+		ec->publicKey = point;
+		if (fido) ec->appid = dupstr(IDEN_SPLIT(szCert));
 
-		// fill out the user key
-		pUserKey = snew(struct ssh2_userkey);
-		pUserKey->key = &ec->sshk;
-		pUserKey->comment = dupstr(szCert);
+		publicKey = &ec->sshk;
 	}
-	else if (!cert_is_fidopath(szCert))
+	else if (!fido)
 	{
 		return cert_mldsa_load(szCert, pCertContext, hCertStore, bAttemptX509);
 	}
 
-	return pUserKey;
+	if (!publicKey) return NULL;
+
+	struct ssh2_userkey *userkey = snew(struct ssh2_userkey);
+	userkey->key = publicKey;
+	userkey->comment = dupstr(szCert);
+	return userkey;
 }
 
 struct ssh2_userkey* cert_load_key_with_x509(
@@ -940,48 +1006,32 @@ struct ssh2_userkey* cert_load_key(LPCSTR szCert)
 
 LPSTR cert_key_string(LPCSTR szCert, BOOL bIncludeSubject)
 {
-	// sanity check
-	if (szCert == NULL)
+	// Use the same certificate snapshot for the public key, selector and optional subject.
+	PCERT_CONTEXT cert = NULL;
+	HCERTSTORE store = NULL;
+	if (!cert_load_cert(szCert, &cert, &store)) return NULL;
+
+	BOOL useX509 = cert_auth_x509_enabled(CERT_QUERY);
+	struct ssh2_userkey *key = cert_get_ssh_userkey(szCert, cert, store, useX509);
+	if (key && bIncludeSubject)
 	{
-		return NULL;
+		char *name = cert_is_fidopath(szCert) ? dupstr(IDEN_SPLIT(szCert)) : cert_subject_name(cert, TRUE);
+		if (name)
+		{
+			sfree(key->comment);
+			key->comment = dupcat(szCert, " ", name);
+			sfree(name);
+		}
 	}
+	CertFreeCertificateContext(cert);
+	if (store) CertCloseStore(store, 0);
+	if (!key) return NULL;
 
-	// load certificate context
-	PCERT_CONTEXT pCertContext = NULL;
-	HCERTSTORE hCertStore = NULL;
-	if (cert_load_cert(szCert, &pCertContext, &hCertStore) == FALSE) return NULL;
-
-	// obtain the key and destroy the comment since we are going to customize it
-	struct ssh2_userkey* pUserKey = cert_get_ssh_userkey(
-		szCert, pCertContext, hCertStore,
-		cert_auth_x509_enabled(CERT_QUERY));
-	if (pUserKey == NULL)
-	{
-		CertFreeCertificateContext(pCertContext);
-		if (hCertStore != NULL) CertCloseStore(hCertStore, 0);
-		return NULL;
-	}
-	sfree(pUserKey->comment);
-	pUserKey->comment = "";
-
-	// fetch the elements of the string
-	LPSTR szKey = ssh2_pubkey_openssh_str(pUserKey);
-	LPSTR szName = bIncludeSubject ? cert_subject_string(szCert) : NULL;
-	LPSTR szHash = cert_get_cert_thumbprint(cert_iden(szCert), pCertContext);
-
-	// append the ssh string, identifier:thumbprint, and optional certificate subject
-	LPSTR szKeyWithComment = szName != NULL ?
-		dupprintf("%s %s %s", szKey, szHash, szName) : dupprintf("%s %s", szKey, szHash);
-
-	// clean and return
-	pUserKey->key->vt->freekey(pUserKey->key);
-	sfree(pUserKey);
-	sfree(szKey);
-	sfree(szName);
-	sfree(szHash);
-	CertFreeCertificateContext(pCertContext);
-	if (hCertStore != NULL) CertCloseStore(hCertStore, 0);
-	return szKeyWithComment;
+	char *result = ssh2_pubkey_openssh_str(key);
+	ssh_key_free(key->key);
+	sfree(key->comment);
+	sfree(key);
+	return result;
 }
 
 static void cert_free_loaded_userkey(struct ssh2_userkey* userkey, const ssh_keyalg* actual_vt)
@@ -1411,12 +1461,17 @@ BOOL cert_sign(struct ssh2_userkey* userkey,
 		strbuf_free(pRawSigWrapped);
 		mp_free(r);
 		mp_free(s);
-
-		if (cert_is_fidopath(userkey->comment))
+	}
+	else if (userkey->key->vt == &ssh_mldsa87_p384)
+	{
+		strbuf *sig = mldsa87_p384_signature(make_ptrlen(pRawSig, iRawSigLen), true);
+		if (!sig)
 		{
-			put_byte(pSignature, iFlags);
-			put_uint32(pSignature, iCounter);
+			sfree(pRawSig);
+			return FALSE;
 		}
+		put_stringz(pSignature, sHashAlgName);
+		put_stringsb(pSignature, sig);
 	}
 	else if (mldsa || userkey->key->vt == &ssh_ecdsa_ed25519_sk)
 	{
@@ -1428,13 +1483,6 @@ BOOL cert_sign(struct ssh2_userkey* userkey,
 		}
 		put_stringz(pSignature, sHashAlgName);
 		put_string(pSignature, pRawSig, iRawSigLen);
-
-		// Security-key assertions also include authenticator flags and a counter.
-		if (cert_is_fidopath(userkey->comment))
-		{
-			put_byte(pSignature, iFlags);
-			put_uint32(pSignature, iCounter);
-		}
 	}
 	else if (cert_keyalg_is_rsa(userkey->key->vt))
 	{
@@ -1471,7 +1519,12 @@ BOOL cert_sign(struct ssh2_userkey* userkey,
 		return FALSE;
 	}
 
-	// cleanup
+	// Security-key assertions also include authenticator flags and a counter.
+	if (cert_is_fidopath(userkey->comment))
+	{
+		put_byte(pSignature, iFlags);
+		put_uint32(pSignature, iCounter);
+	}
 	sfree(pRawSig);
 	return TRUE;
 }

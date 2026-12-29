@@ -34,8 +34,6 @@ $HostName = '127.0.0.1'
 $Port = 2222
 $UserName = 'testuser'
 
-Set-StrictMode -Version Latest
-
 $PSNativeCommandUseErrorActionPreference = $true
 
 # Initialize state and path hashtables for tracking test results and system resources
@@ -1281,7 +1279,7 @@ function Invoke-PageantAgentTest(
         Add-Result -Name "PAGEANT-AGENT-$Name" -Status 'Pass' -Detail 'SSH via Pageant agent socket authenticated successfully.'
     }
     finally {
-        if ($Bridge.Process -and -not $Bridge.Process.HasExited) { Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue }
+        Stop-Pageants
     }
 }
 
@@ -2347,16 +2345,14 @@ function Test-PageantFilters([object[]]$Positive, [object[]]$Negative, [object]$
     }
 
     $ExpiredCase = $Negative | Where-Object Name -eq 'NEG-EXPIRED' | Select-Object -First 1
+    $UntrustedCase = $Negative | Where-Object Name -eq 'NEG-UNTRUSTED' | Select-Object -First 1
     Remove-ItemProperty -LiteralPath 'HKCU:\Software\SimonTatham\PuTTY' -Name 'IgnoreCertName' `
         -ErrorAction SilentlyContinue
     $FilterArgs = @('-x509off', '-allowanycertoff',
         ($TrustTestRoots ? '-trustedcertsonly' : '-trustedcertsonlyoff'))
 
     # Test autoload with expiry and optional trust filters
-    $AutoloadArgs = [List[string]]::new()
-    $AutoloadArgs.AddRange([string[]]($FilterArgs + @(
-        '-autoload', '-ignoreexpiredcerts', '-smartcardlogoncertsonlyoff')))
-
+    $AutoloadArgs = $FilterArgs + @('-autoload', '-ignoreexpiredcerts', '-smartcardlogoncertsonlyoff')
     $Bridge = Start-Pageant -Arguments $AutoloadArgs -ClearSavedList
 
     try {
@@ -2367,48 +2363,50 @@ function Test-PageantFilters([object[]]$Positive, [object[]]$Negative, [object]$
             if ($Keys -notcontains (Get-KeyId $Case.AuthorizedKey)) { throw "Missing autoloaded key for $($Case.Name)." }
         }
 
-        # Verify negative certificates are properly filtered
-        # NEG-SERVERAUTH (EKU) and NEG-EXPIRED (-ignoreexpiredcerts) are always
-        # filtered here; NEG-UNTRUSTED only when the trusted-certs check is active.
-        $ExpectedFiltered = if ($TrustTestRoots) {
-            @($Negative)
-        }
-        else {
-            @($Negative | Where-Object Name -ne 'NEG-UNTRUSTED')
-        }
-
-        foreach ($Case in $ExpectedFiltered) {
-            if ($Keys -contains $Case.KeyId) { throw "Unexpected filtered key listed for $($Case.Name)." }
+        # The self-signed client certificate is eligible only when trust filtering is off.
+        foreach ($Case in $Negative) {
+            $ShouldAutoload = $Case.Name -eq 'NEG-UNTRUSTED' -and -not $TrustTestRoots
+            $WasAutoloaded = $Keys -contains $Case.KeyId
+            if ($WasAutoloaded -ne $ShouldAutoload) {
+                throw "Unexpected autoload result for $($Case.Name)."
+            }
         }
 
         Add-Result -Name 'PAGEANT-AUTOLOAD' -Status 'Pass' -Detail (Get-PageantAutoloadMessage)
-
-        # -ignoreexpiredcerts must exclude expired certs from the list (issue #166)
         if ($ExpiredCase) {
-            if ($Keys -contains $ExpiredCase.KeyId) { throw 'Expected NEG-EXPIRED to be filtered out when -ignoreexpiredcerts is enabled.' }
             Add-Result -Name 'PAGEANT-IGNOREEXPIRED' -Status 'Pass' -Detail 'Verified -ignoreexpiredcerts filters expired certificates out of the autoload list.'
-        }
-
-        if ($TrustTestRoots -and ($Negative | Where-Object Name -eq 'NEG-UNTRUSTED')) {
-            Add-Result -Name 'PAGEANT-TRUSTFILTER' -Status 'Pass' `
-                -Detail 'Listed trusted certificates and excluded the untrusted client certificate.'
-        }
-        else {
-            Add-Result -Name 'PAGEANT-TRUSTFILTER' -Status 'Skip' `
-                -Detail 'Trust filtering requires installed test roots and an untrusted client certificate.'
         }
     }
     finally {
-        if ($Bridge.Process -and -not $Bridge.Process.HasExited) { Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue }
+        Stop-Pageants
+    }
+
+    # Exercise rejection even when the host's trusted root store must remain unchanged.
+    if (-not $UntrustedCase) {
+        Add-Result -Name 'PAGEANT-TRUSTFILTER' -Status 'Skip' -Detail 'No untrusted client certificate available.'
+    }
+    elseif ($TrustTestRoots) {
+        Add-Result -Name 'PAGEANT-TRUSTFILTER' -Status 'Pass' `
+            -Detail 'Listed trusted certificates and excluded the untrusted client certificate.'
+    }
+    else {
+        $Bridge = Start-Pageant -Arguments @('-x509off', '-allowanycertoff', '-autoload',
+            '-ignoreexpiredcerts', '-smartcardlogoncertsonlyoff', '-trustedcertsonly') -ClearSavedList
+        try {
+            $Keys = @(Get-PageantKeys -Agent $Bridge.Agent | ForEach-Object { Get-KeyId $_ })
+            if ($Keys -contains $UntrustedCase.KeyId) { throw 'The trust filter listed an untrusted client certificate.' }
+            Add-Result -Name 'PAGEANT-TRUSTFILTER' -Status 'Pass' `
+                -Detail 'The untrusted client certificate was listed only when trust filtering was off.'
+        }
+        finally {
+            Stop-Pageants
+        }
     }
 
     # OFF-state counterpart: with -ignoreexpiredcertsoff the expired cert must stay
     # listed. Mirror the trust filter so the chain path is checked too (issue #166).
     if ($ExpiredCase) {
-        $ShowExpiredArgs = [List[string]]::new()
-        $ShowExpiredArgs.AddRange([string[]]($FilterArgs + @(
-            '-autoload', '-ignoreexpiredcertsoff', '-smartcardlogoncertsonlyoff')))
-
+        $ShowExpiredArgs = $FilterArgs + @('-autoload', '-ignoreexpiredcertsoff', '-smartcardlogoncertsonlyoff')
         $Bridge = Start-Pageant -Arguments $ShowExpiredArgs -ClearSavedList
 
         try {
@@ -2417,7 +2415,7 @@ function Test-PageantFilters([object[]]$Positive, [object[]]$Negative, [object]$
             Add-Result -Name 'PAGEANT-SHOWEXPIRED' -Status 'Pass' -Detail 'Verified expired certificates remain listed when the No Expired Certs filter is disabled.'
         }
         finally {
-            if ($Bridge.Process -and -not $Bridge.Process.HasExited) { Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue }
+            Stop-Pageants
         }
     }
 
@@ -2439,7 +2437,7 @@ function Test-PageantFilters([object[]]$Positive, [object[]]$Negative, [object]$
             Add-Result -Name 'PAGEANT-SCLOGONFILTER' -Status 'Pass' -Detail 'Verified -smartcardlogoncertsonly lists only smart card logon certificates.'
         }
         finally {
-            if ($Bridge.Process -and -not $Bridge.Process.HasExited) { Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue }
+            Stop-Pageants
         }
     }
     else {
@@ -2466,7 +2464,7 @@ function Test-PageantFilters([object[]]$Positive, [object[]]$Negative, [object]$
             Add-Result -Name 'PAGEANT-SAVELIST' -Status 'Pass' -Detail 'Pageant restored saved certificate list from registry.'
         }
         finally {
-            if ($Bridge.Process -and -not $Bridge.Process.HasExited) { Stop-Process -Id $Bridge.Process.Id -Force -ErrorAction SilentlyContinue }
+            Stop-Pageants
         }
     }
 }
@@ -2529,6 +2527,7 @@ function Test-RegistryFlags {
         ForcePinCaching         = @{ On = '-forcepincache';           Off = '-forcepincacheoff' }
         ForgetPinOnRemoval      = @{ On = '-forgetpinonremoval';      Off = '-forgetpinonremovaloff' }
         CertAuthPrompting       = @{ On = '-certauthprompting';       Off = '-certauthpromptingoff' }
+        AuthX509                = @{ On = '-x509';                    Off = '-x509off' }
         SmartCardLogonCertsOnly = @{ On = '-smartcardlogoncertsonly'; Off = '-smartcardlogoncertsonlyoff' }
         TrustedCertsOnly        = @{ On = '-trustedcertsonly';        Off = '-trustedcertsonlyoff' }
         IgnoreExpiredCerts      = @{ On = '-ignoreexpiredcerts';      Off = '-ignoreexpiredcertsoff' }
@@ -2753,7 +2752,10 @@ try {
     $DockerCmd = Get-Command docker -ErrorAction SilentlyContinue
     if (-not $DockerCmd) { throw 'Docker is not installed or not in PATH.' }
 
-    $DockerInfo = Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @('info', '--format', '{{.OSType}}') -IgnoreExitCode
+    # Check the daemon without waiting for metadata from unrelated CLI plugins.
+    $DockerInfo = Invoke-Native -FilePath $DockerCmd.Source -ArgumentList @(
+        'version', '--format', '{{.Server.Os}}'
+    ) -IgnoreExitCode
     if ($DockerInfo.ExitCode -ne 0) { throw "Docker daemon is not running: $($DockerInfo.StdErr)" }
 
     if (-not (Test-Path -LiteralPath $PkixDockerfile -PathType Leaf)) {

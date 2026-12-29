@@ -82,7 +82,7 @@ static HWND cert_fido_get_assertion_hwnd(VOID)
 	return GetDesktopWindow();
 }
 
-static DWORD cert_fido_wait_for_thread(HANDLE hThread)
+static void cert_fido_wait_for_thread(HANDLE hThread)
 {
 	// wait for thread to complete while dispatching messages
 	BOOL bQuit = FALSE;
@@ -103,12 +103,10 @@ static DWORD cert_fido_wait_for_thread(HANDLE hThread)
 		}
 	}
 
-	// wait for thread to complete
-	DWORD iExitCode;
-	GetExitCodeThread(hThread, &iExitCode);
+	// Keep the caller's stack parameters alive even if the message wait failed.
+	WaitForSingleObject(hThread, INFINITE);
 	CloseHandle(hThread);
 	if (bQuit) PostQuitMessage(iQuitCode);
-	return iExitCode;
 }
 
 static INIT_ONCE fido_webauthn_once = INIT_ONCE_STATIC_INIT;
@@ -144,14 +142,7 @@ DWORD WINAPI WebAuthNAuthenticatorGetAssertionThread(LPVOID lpParam)
 
 	pParams->hResult = WebAuthNAuthenticatorGetAssertion(pParams->hWnd, pParams->pwszRpId,
 		pParams->pWebAuthNClientData, pParams->pWebAuthNGetAssertionOptions, &pParams->ppWebAuthNAssertion);
-	if (pParams->hResult != S_OK)
-	{
-		ExitThread(1);
-		return FALSE;
-	}
-
-	ExitThread(0);
-	return TRUE;
+	return 0;
 }
 
 static const fido_algorithm_details_t fido_algorithms[] = {
@@ -475,10 +466,11 @@ BYTE* cert_fido_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 	// sanity check for webauthn support
 	if (!LoadDelayLoadedLibaries()) return NULL;
 
-	//  convert to unicode 
-	LPSTR szAppId = &userkey->comment[IDEN_FIDO_SIZE];
-	WCHAR szAppIdUnicode[FIDO_MAX_APPID_LEN] = L"";
-	if (MultiByteToWideChar(CP_UTF8, 0, szAppId, -1, szAppIdUnicode, _countof(szAppIdUnicode)) == 0) return NULL;
+	// Resolve the exact application whose public key was offered.
+	LPCSTR szAppId = userkey->comment + IDEN_FIDO_SIZE;
+	WCHAR szAppIdUnicode[FIDO_MAX_APPID_LEN];
+	if (!*szAppId || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, szAppId, -1,
+		szAppIdUnicode, _countof(szAppIdUnicode))) return NULL;
 
 	//  determine with algorithm to sign with 
 	const fido_algorithm_details_t* pAlgorithm = cert_fido_lookup_algorithm(sHashAlgName);
@@ -534,8 +526,8 @@ BYTE* cert_fido_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 	if (hThread == NULL) return NULL;
 
 	// wait for thread to complete while dispatching messages
-	DWORD iExitCode = cert_fido_wait_for_thread(hThread);
-	if (iExitCode != 0 || pParams.ppWebAuthNAssertion == NULL)
+	cert_fido_wait_for_thread(hThread);
+	if (pParams.hResult != S_OK || !pParams.ppWebAuthNAssertion)
 	{
 		WCHAR szDbg[256];
 		wsprintfW(szDbg, L"PuTTY-CAC FIDO: WebAuthNAuthenticatorGetAssertion 函数失败: 0x%08lX (%ls)\n",
@@ -659,12 +651,11 @@ void cert_fido_load_cert(LPCSTR szCert, PCCERT_CONTEXT* ppCertCtx, HCERTSTORE* p
 	*ppCertCtx = NULL;
 	*phStore = NULL;
 
-	// split on the hint symbol to get the appid
-	LPSTR sApplicationId = IDEN_SPLIT(szCert);
-
-	// convert to unicode in order to 
-	WCHAR szAppIdUnicode[FIDO_MAX_APPID_LEN] = L"";
-	if (MultiByteToWideChar(CP_UTF8, 0, sApplicationId, -1, szAppIdUnicode, _countof(szAppIdUnicode)) == 0) return;
+	// Reject malformed application names instead of looking up a replacement character.
+	LPCSTR app = szCert + IDEN_FIDO_SIZE;
+	WCHAR szAppIdUnicode[FIDO_MAX_APPID_LEN];
+	if (!*app || !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, app, -1,
+		szAppIdUnicode, _countof(szAppIdUnicode))) return;
 
 	// fetch value from registry
 	fido_public_key_buffer_t tPublicKey;
@@ -709,10 +700,12 @@ HCERTSTORE cert_fido_get_cert_store()
 	{
 		DWORD iPublicKeyBufferSize = sizeof(tPublicKey);
 		DWORD iApplicationIdSize = _countof(sApplicationId);
+		DWORD type;
 		LSTATUS status = RegEnumValueW(hEnumKey, iIndex, sApplicationId, &iApplicationIdSize,
-			NULL, NULL, (PBYTE)&tPublicKey, &iPublicKeyBufferSize);
+			NULL, &type, (PBYTE)&tPublicKey, &iPublicKeyBufferSize);
 		if (status == ERROR_MORE_DATA) continue;
 		if (status != ERROR_SUCCESS) break;
+		if (type != REG_BINARY || !iApplicationIdSize) continue;
 
 		PCCERT_CONTEXT pCertContext = NULL;
 		if (cert_fido_get_cert(&tPublicKey.tHeader, iPublicKeyBufferSize, sApplicationId, &pCertContext) == TRUE)
@@ -753,14 +746,7 @@ DWORD WINAPI WebAuthNAuthenticatorMakeCredentialThread(LPVOID lpParam)
 	pParams->hResult = WebAuthNAuthenticatorMakeCredential(pParams->hWnd, pParams->pRpInformation,
 		pParams->pUserInformation, pParams->pPubKeyCredParams, pParams->pWebAuthNClientData,
 		pParams->pWebAuthNMakeCredentialOptions, &pParams->ppWebAuthNCredentialAttestation);
-	if (pParams->hResult != S_OK)
-	{
-		ExitThread(1);
-		return FALSE;
-	}
-
-	ExitThread(0);
-	return TRUE;
+	return 0;
 }
 
 HRESULT fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplication,
@@ -772,8 +758,10 @@ HRESULT fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplica
 	WCHAR szAppIdUnicode[FIDO_MAX_APPID_LEN];
 	WCHAR szAppDisplayUnicode[FIDO_MAX_DISPLAY_LEN];
 
-	if (!MultiByteToWideChar(CP_UTF8, 0, szApplication, -1, szAppIdUnicode, _countof(szAppIdUnicode)) ||
-		!MultiByteToWideChar(CP_UTF8, 0, szDisplayName, -1, szAppDisplayUnicode, _countof(szAppDisplayUnicode)))
+	if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, szApplication, -1,
+			szAppIdUnicode, _countof(szAppIdUnicode)) ||
+		!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, szDisplayName, -1,
+			szAppDisplayUnicode, _countof(szAppDisplayUnicode)))
 		return E_INVALIDARG;
 
 	const fido_algorithm_details_t* pAlgorithm = NULL;
@@ -848,7 +836,7 @@ HRESULT fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplica
 		tCredentialOptions.Extensions.pExtensions = &tCredProtectExt;
 	}
 
-	//  create new credential on the key on a seperate thread
+	// Create the credential on a worker thread.
 	struct MakeCredentialThreadParams pParams = { 0 };
 	pParams.hWnd = cert_fido_get_assertion_hwnd();
 	pParams.pPubKeyCredParams = &WebAuthNCredentialParameters;
@@ -860,8 +848,8 @@ HRESULT fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplica
 	if (hThread == NULL) return E_FAIL;
 
 	// wait for thread to complete while dispatching messages
-	DWORD iExitCode = cert_fido_wait_for_thread(hThread);
-	if (iExitCode != 0)
+	cert_fido_wait_for_thread(hThread);
+	if (pParams.hResult != S_OK)
 	{
 		WCHAR szDbg[256];
 		wsprintfW(szDbg, L"PuTTY-CAC FIDO: WebAuthNAuthenticatorMakeCredential 函数失败: 0x%08lX (%ls)\n",

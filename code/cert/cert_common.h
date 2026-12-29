@@ -16,6 +16,8 @@ typedef struct cert_mldsa_params
 	const struct ssh_keyalg *raw, *x509;
 } cert_mldsa_params;
 
+#define SSH_MLDSA87_P384 "ssh-mldsa87-p384"
+
 #ifdef PUTTY_CAC_SSH_TYPES_DEFINED
 struct cert_mldsa_key
 {
@@ -23,7 +25,7 @@ struct cert_mldsa_key
 	strbuf *public_key, *cert_body;
 };
 
-extern const ssh_keyalg ssh_mldsa_44, ssh_mldsa_65, ssh_mldsa_87;
+extern const ssh_keyalg ssh_mldsa_44, ssh_mldsa_65, ssh_mldsa_87, ssh_mldsa87_p384;
 extern const ssh_keyalg ssh_x509v3_mldsa_44, ssh_x509v3_mldsa_65, ssh_x509v3_mldsa_87;
 
 struct x509_ssh_rsa_key
@@ -109,7 +111,6 @@ EXTERN BOOL cert_allow_any_cert(CERT_SETCMD iCommand);
 EXTERN BOOL cert_auto_load_certs(CERT_SETCMD iCommand);
 EXTERN BOOL cert_auth_x509_enabled(CERT_SETCMD iCommand);
 EXTERN BOOL cert_provider_keys_first(CERT_SETCMD iCommand);
-EXTERN LPCSTR cert_ignore_cert_name(LPCSTR sValue);
 EXTERN BOOL cert_cmdline_parse(LPCSTR sCommand);
 EXTERN DWORD cert_menu_flags(BOOL(*func)(CERT_SETCMD iCommand));
 EXTERN struct ssh2_userkey * cert_load_key_for_keyalg(LPCSTR szCert, const struct ssh_keyalg * requested_vt);
@@ -122,8 +123,9 @@ EXTERN BOOL cert_sign_for_keyalg(LPCSTR szCert,
 EXTERN VOID cert_set_busy_cursor(HWND hWnd, BOOL bBusy);
 EXTERN VOID cert_set_parent_hwnd(HWND hWnd);
 EXTERN HWND cert_get_parent_hwnd(VOID);
-EXTERN void cert_copy_to_clipboard(HWND hwnd, const char *text);
+EXTERN void cert_copy_to_clipboard(HWND hwnd, const wchar_t *text);
 EXTERN LPSTR cert_key_string(LPCSTR szCert, BOOL bIncludeSubject);
+EXTERN LPSTR cert_subject_name(PCCERT_CONTEXT cert, BOOL reverse);
 EXTERN LPSTR cert_subject_string(LPCSTR szCert);
 EXTERN PCCERT_CONTEXT cert_select_certificate(LPCSTR szIden, BOOL bAutoSelect, LPCWSTR sCustomPrompt);
 EXTERN LPSTR cert_prompt(LPCSTR szIden, BOOL bAutoSelect, LPCWSTR sCustomPrompt);
@@ -174,12 +176,10 @@ EXTERN LPSTR cert_capi_create_key(LPCSTR szAlgName, LPCSTR sSubjectName, BOOL bH
 #define IDEN_FIDO_SIZE (strlen(IDEN_FIDO))
 
 #define IDEN_SPLIT(p) (strchr(p,':') + 1)
-#define IDEN_PREFIX(p) (cert_is_capipath(p) ? IDEN_CAPI : cert_is_pkcspath(p) ? IDEN_PKCS : IDEN_FIDO)
 
 #define cert_is_capipath(p) (p != NULL && _strnicmp((LPSTR) p, IDEN_CAPI, IDEN_CAPI_SIZE) == 0)
 #define cert_is_pkcspath(p) (p != NULL && _strnicmp((LPSTR) p, IDEN_PKCS, IDEN_PKCS_SIZE) == 0)
 #define cert_is_fidopath(p) (p != NULL && _strnicmp((LPSTR) p, IDEN_FIDO, IDEN_FIDO_SIZE) == 0)
 #define cert_is_certpath(p) (p != NULL && (cert_is_capipath(p) || cert_is_pkcspath(p) || cert_is_fidopath(p)))
-#define cert_iden(p) (cert_is_capipath(p) ? IDEN_CAPI : (cert_is_pkcspath(p) ? IDEN_PKCS : (cert_is_fidopath(p) ? IDEN_FIDO : "")))
 
 #endif /* PUTTY_CAC */

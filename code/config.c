@@ -24,61 +24,75 @@ void cert_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 	Conf* conf = (Conf*)data;
 	struct cert_data* certd = (struct cert_data*)ctrl->context.p;
 
-	// use the clear button initialization to prepopulate the thumbprint field
-	if (ctrl == certd->cert_clear_button && event == EVENT_REFRESH)
+	// Apply the selection once and use the same label when reloading a saved session.
+	const char *selector = conf_get_str(conf, CONF_cert_fingerprint);
+	if (event == EVENT_ACTION)
 	{
-		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
-		if (cert_is_certpath(szCert))
+		if (ctrl == certd->cert_copy_clipboard_button)
 		{
-			dlg_text_set(certd->cert_thumbprint_text, dlg, szCert);
+			bool includeSubject = GetKeyState(VK_SHIFT) >= 0;
+			char *key = cert_key_string(selector, includeSubject);
+			if (!key) return;
+
+			int codepage = cert_is_fidopath(selector) ? CP_UTF8 : CP_ACP;
+			WCHAR *text = dup_mb_to_wc(codepage, key);
+			cert_copy_to_clipboard(dlg->hwnd, text);
+			sfree(text);
+			sfree(key);
+			return;
 		}
-	}
+		if (ctrl == certd->cert_view_button)
+		{
+			cert_display_cert(selector, dlg->hwnd);
+			return;
+		}
 
-	// handle copy clipboard button press
-	if (ctrl == certd->cert_copy_clipboard_button && event == EVENT_ACTION)
-	{
-		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
-		char* szKeyString = cert_key_string(szCert, GetKeyState(VK_SHIFT) >= 0);
-		if (szKeyString == NULL) return;
-		cert_copy_to_clipboard(dlg->hwnd, szKeyString);
-		sfree(szKeyString);
-	}
+		// Only the Clear button removes the selection without prompting.
+		const char *provider = NULL;
+		if (ctrl == certd->cert_set_capi_button)
+			provider = IDEN_CAPI;
+		else if (ctrl == certd->cert_set_pkcs_button)
+			provider = IDEN_PKCS;
+		else if (ctrl == certd->cert_set_fido_button)
+			provider = IDEN_FIDO;
+		else if (ctrl != certd->cert_clear_button)
+			return;
 
-	// handle view clipboard button press
-	if (ctrl == certd->cert_view_button && event == EVENT_ACTION)
-	{
-		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
-		cert_display_cert(szCert, NULL);
-	}
+		// Cancellation leaves the active key and authentication preference unchanged.
+		char *selected = NULL;
+		if (provider)
+		{
+			selected = cert_prompt(provider, FALSE, NULL);
+			if (!selected) return;
+		}
 
-	// handle certificate clear button press
-	if (ctrl == certd->cert_clear_button && event == EVENT_ACTION)
+		bool enableAuth = selected != NULL;
+		conf_set_str(conf, CONF_cert_fingerprint, selected ? selected : "");
+		conf_set_bool(conf, CONF_cert_attempt_auth, enableAuth);
+		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, enableAuth);
+		sfree(selected);
+		selector = conf_get_str(conf, CONF_cert_fingerprint);
+	}
+	else if (event != EVENT_REFRESH || ctrl != certd->cert_clear_button)
+		return;
+
+	// Show the thumbprint without the PKCS library path, which may itself contain '='.
+	if (cert_is_pkcspath(selector))
 	{
+		char *label = dupprintf("%.*s", (int)strcspn(selector, "="), selector);
+		dlg_text_set(certd->cert_thumbprint_text, dlg, label);
+		sfree(label);
+	}
+	else if (cert_is_fidopath(selector))
+	{
+		WCHAR *label = decode_utf8_to_wide_string(selector);
+		dlg_text_set_wide(certd->cert_thumbprint_text, dlg, label);
+		sfree(label);
+	}
+	else if (cert_is_capipath(selector))
+		dlg_text_set(certd->cert_thumbprint_text, dlg, selector);
+	else
 		dlg_text_set(certd->cert_thumbprint_text, dlg, "<未选择证书/密钥>");
-		conf_set_str(conf, CONF_cert_fingerprint, "");
-		conf_set_bool(conf, CONF_cert_attempt_auth, 0);
-		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, 0);
-	}
-
-	// handle certificate set button press
-	const char* szProvider = ctrl == certd->cert_set_capi_button ? IDEN_CAPI :
-		ctrl == certd->cert_set_pkcs_button ? IDEN_PKCS :
-		ctrl == certd->cert_set_fido_button ? IDEN_FIDO : NULL;
-	if (szProvider != NULL && event == EVENT_ACTION)
-	{
-		char* szCert = cert_prompt(szProvider, FALSE, NULL);
-		if (szCert == NULL) return;
-		conf_set_str(conf, CONF_cert_fingerprint, szCert);
-		conf_set_bool(conf, CONF_cert_attempt_auth, 1);
-		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, 1);
-		if (ctrl == certd->cert_set_pkcs_button)
-		{
-			char* equals = strrchr(szCert, '=');
-			if (equals != NULL) *equals = '\0';
-		}
-		dlg_text_set(certd->cert_thumbprint_text, dlg, szCert);
-		sfree(szCert);
-	}
 }
 
 struct fido_data {
@@ -139,7 +153,9 @@ void fido_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 	if (ctrl == fidod->fido_create_key_button && event == EVENT_ACTION)
 	{
 		// special alert about unusual types
-		const char* szAlgId = szAlgTable[dlg_listbox_index(fidod->fido_algo_combobox, dlg)];
+		int index = dlg_listbox_index(fidod->fido_algo_combobox, dlg);
+		if (index < 0 || index >= _countof(szAlgTable)) return;
+		const char* szAlgId = szAlgTable[index];
 		if ((strcmp(szAlgId, "ecdsa-sha2-nistp384") == 0 || strcmp(szAlgId, "ecdsa-sha2-nistp521") == 0) &&
 			MessageBoxW(NULL, L"PuTTY CAC 支持某些算法，但大多数安全令牌并不支持。"\
 				L"因此，密钥创建可能会失败，或者即使你输入了正确的 PIN，也可能会在"\
@@ -147,7 +163,7 @@ void fido_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 				L"FIDO 密钥类型警告", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES) return;
 
 		// display name
-		char* szDisplayName = dlg_editbox_get(fidod->fido_display_text, dlg);
+		char* szDisplayName = dlg_editbox_get_utf8(fidod->fido_display_text, dlg);
 		if (szDisplayName == NULL || strlen(szDisplayName) == 0) {
 			MessageBoxW(NULL, L"提供的显示名称无效。"\
 				L"这个值不能为空。"\
@@ -158,8 +174,8 @@ void fido_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 		}
 
 		// sanity check on parameters
-		char* szAppId = dlg_editbox_get(fidod->fido_app_text, dlg);
-		if (szAppId == NULL || strstr(szAppId, "ssh:") != szAppId)
+		char* szAppId = dlg_editbox_get_utf8(fidod->fido_app_text, dlg);
+		if (szAppId == NULL || !strstartswith(szAppId, "ssh:"))
 		{
 			MessageBoxW(NULL, L"提供的应用名称无效。"\
 				L"出于兼容性原因，这个值必须以 'ssh:' 开头。"\
@@ -257,7 +273,8 @@ void capi_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 		"ecdsa-sha2-nistp521",
 		"ssh-mldsa-44",
 		"ssh-mldsa-65",
-		"ssh-mldsa-87"
+		"ssh-mldsa-87",
+		SSH_MLDSA87_P384
 	};
 
 	// handle certificate filter - ignore expired
@@ -292,6 +309,13 @@ void capi_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
 		}
 		dlg_listbox_select(ctrl, dlg, 1);
 		dlg_update_done(ctrl, dlg);
+	}
+
+	if (ctrl == capid->capi_algo_combobox && event == EVENT_SELCHANGE)
+	{
+		int index = dlg_listbox_index(ctrl, dlg);
+		if (index >= 0 && !strcmp(szAlgTable[dlg_listbox_getid(ctrl, dlg, index)], SSH_MLDSA87_P384))
+			dlg_radiobutton_set(capid->capi_provider_radio, dlg, 1);
 	}
 
 	// handle capi key create button press
@@ -393,13 +417,9 @@ void portable_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int eve
 
 	if (ctrl == portd->portable_export_button && event == EVENT_REFRESH)
 	{
-		WCHAR sPathW[MAX_PATH];
-		char sPathA[MAX_PATH];
-		if (cert_portable_get_settings_path(sPathW))
-			WideCharToMultiByte(CP_ACP, 0, sPathW, -1, sPathA, sizeof(sPathA), NULL, NULL);
-		else
-			strcpy(sPathA, "<path unavailable>");
-		dlg_text_set(portd->portable_path_text, dlg, sPathA);
+		WCHAR path[MAX_PATH];
+		dlg_text_set_wide(portd->portable_path_text, dlg,
+			cert_portable_get_settings_path(path) ? path : L"<path unavailable>");
 	}
 
 	if (ctrl == portd->portable_export_button && event == EVENT_ACTION)
@@ -423,9 +443,18 @@ void portable_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int eve
 				WCHAR sExe[MAX_PATH];
 				STARTUPINFOW si = { .cb = sizeof(si) };
 				PROCESS_INFORMATION pi = {0};
-				if (GetModuleFileNameW(NULL, sExe, MAX_PATH) > 0)
-					CreateProcessW(sExe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
-				ExitProcess(0);
+
+				// Keep the running instance available if its replacement cannot start.
+				DWORD length = GetModuleFileNameW(NULL, sExe, _countof(sExe));
+				if (length && length < _countof(sExe) &&
+					CreateProcessW(sExe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi))
+				{
+					CloseHandle(pi.hThread);
+					CloseHandle(pi.hProcess);
+					ExitProcess(0);
+				}
+				MessageBoxW(dlg->hwnd, L"Settings were exported. Restart PuTTY manually to use putty.dat.",
+					L"PuTTY-CAC", MB_OK | MB_ICONWARNING);
 			}
 		}
 		else

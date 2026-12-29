@@ -121,53 +121,60 @@ BOOL cert_context_matches_sha1(PCCERT_CONTEXT pCertContext,
 		memcmp(pbThumb, pbContextThumb, SHA1_BINARY_SIZE) == 0;
 }
 
+static BOOL cert_read_string_property(PCCERT_CONTEXT cert, DWORD property, WCHAR *text, DWORD bytes)
+{
+	// Provider selectors require a nonempty, null-terminated UTF-16 string.
+	if (!CertGetCertificateContextProperty(cert, property, text, &bytes))
+		return FALSE;
+	if (bytes < 2 * sizeof(WCHAR) || bytes % sizeof(WCHAR) != 0)
+		return FALSE;
+
+	DWORD length = bytes / sizeof(WCHAR);
+	return text[0] != L'\0' && text[length - 1] == L'\0';
+}
+
 LPSTR cert_get_cert_thumbprint(LPCSTR szIden, PCCERT_CONTEXT pCertContext)
 {
 	// sanity check
 	if (szIden == NULL || pCertContext == NULL) return NULL;
 
-	BYTE pbThumbBinary[SHA1_BINARY_SIZE];
-	DWORD cbThumbBinary = SHA1_BINARY_SIZE;
-	if (CertGetCertificateContextProperty(pCertContext, CERT_HASH_PROP_ID, pbThumbBinary, &cbThumbBinary) == FALSE)
+	// FIDO selectors carry a UTF-8 application name instead of a certificate hash.
+	if (cert_is_fidopath(szIden))
 	{
+		WCHAR app[FIDO_MAX_APPID_LEN];
+		if (!cert_read_string_property(pCertContext, CERT_FRIENDLY_NAME_PROP_ID, app, sizeof(app)))
+			return NULL;
+
+		char *name = encode_wide_string_as_utf8(app);
+		char *selector = dupcat(IDEN_FIDO, name);
+		sfree(name);
+		return selector;
+	}
+
+	// CAPI and PKCS selectors identify the certificate by its SHA-1 thumbprint.
+	BYTE thumb[SHA1_BINARY_SIZE];
+	DWORD size = sizeof(thumb);
+	if (!CertGetCertificateContextProperty(pCertContext, CERT_HASH_PROP_ID, thumb, &size) ||
+		size != sizeof(thumb))
 		return NULL;
-	}
 
-	CHAR szThumbHex[SHA1_HEX_SIZE + 1];
-	DWORD iThumbHexSize = _countof(szThumbHex);
-	CryptBinaryToStringA(pbThumbBinary, cbThumbBinary,
-		CRYPT_STRING_HEXRAW | CRYPT_STRING_NOCRLF, szThumbHex, &iThumbHexSize);
+	char hex[SHA1_HEX_SIZE + 1];
+	DWORD chars = _countof(hex);
+	if (!CryptBinaryToStringA(thumb, size, CRYPT_STRING_HEXRAW | CRYPT_STRING_NOCRLF, hex, &chars))
+		return NULL;
 
-	LPSTR szThumb = NULL;
-	if (cert_is_capipath(szIden))
-	{
-		szThumb = dupprintf("CAPI:%s", szThumbHex);
-	}
-	else if (cert_is_pkcspath((LPSTR)szIden))
-	{
-		// retrieve the pkcs library that was stashed in the custom cert property
-		WCHAR szFileName[MAX_PATH + 1];
-		DWORD cbFileName = sizeof(szFileName);
-		if (CertGetCertificateContextProperty(pCertContext, CERT_PVK_FILE_PROP_ID, szFileName, &cbFileName) == TRUE)
-		{
-			szThumb = dupprintf("PKCS:%s=%S", szThumbHex, szFileName);
-		}
-	}
-	else if (cert_is_fidopath(szIden))
-	{
-		// retrieve the application id that was stashed in the custom cert property
-		LPWSTR szCertData = NULL;
-		DWORD iAppIdSize = 1000;
-		CertGetCertificateContextProperty(pCertContext, CERT_FRIENDLY_NAME_PROP_ID, NULL, &iAppIdSize);
-		if (iAppIdSize > 0 && (szCertData = malloc(iAppIdSize)) && CertGetCertificateContextProperty(
-			pCertContext, CERT_FRIENDLY_NAME_PROP_ID, szCertData, &iAppIdSize) == TRUE)
-		{
-			szThumb = dupprintf("FIDO:%S", szCertData);
-		}
-		free(szCertData);
-	}
+	if (cert_is_capipath(szIden)) return dupcat(IDEN_CAPI, hex);
+	if (!cert_is_pkcspath(szIden)) return NULL;
 
-	return szThumb;
+	// Retrieve the PKCS library stored with the certificate.
+	WCHAR path[MAX_PATH + 1];
+	if (!cert_read_string_property(pCertContext, CERT_PVK_FILE_PROP_ID, path, sizeof(path)))
+		return NULL;
+
+	char *library = dup_wc_to_mb(CP_ACP, path, "");
+	char *selector = dupcat(IDEN_PKCS, hex, "=", library);
+	sfree(library);
+	return selector;
 }
 
 PCCERT_CONTEXT cert_select_certificate(LPCSTR szIden, BOOL bAutoSelect, LPCWSTR sCustomPrompt)
@@ -242,7 +249,7 @@ LPSTR cert_prompt(LPCSTR szIden, BOOL bAutoSelect, LPCWSTR sCustomPrompt)
 {
 	PCCERT_CONTEXT cert = cert_select_certificate(szIden, bAutoSelect, sCustomPrompt);
 	if (!cert) return NULL;
-	LPSTR selector = cert_get_cert_thumbprint(IDEN_PREFIX(szIden), cert);
+	LPSTR selector = cert_get_cert_thumbprint(szIden, cert);
 	CertFreeCertificateContext(cert);
 	return selector;
 }
@@ -304,8 +311,11 @@ BOOL cert_confirm_signing(LPCSTR sFingerPrint, LPCSTR sComment,
 		"指纹", sFingerPrint != NULL ? sFingerPrint : "",
 		"您是否允许此签名操作？？");
 
-	int iResponse = MessageBox(hWndOwner, sMessage, "证书和密钥使用确认 - Pageant",
+	int codepage = bIsCert && cert_is_fidopath(sComment) ? CP_UTF8 : CP_ACP;
+	WCHAR *message = dup_mb_to_wc(codepage, sMessage);
+	int iResponse = MessageBoxW(hWndOwner, message, L"书和密钥使用确认 - Pageant",
 		MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO);
+	sfree(message);
 	sfree(sMessage);
 	sfree(sDescription);
 
@@ -313,22 +323,38 @@ BOOL cert_confirm_signing(LPCSTR sFingerPrint, LPCSTR sComment,
 	return (iResponse == IDYES);
 }
 
-void cert_copy_to_clipboard(HWND hwnd, const char *text)
+void cert_copy_to_clipboard(HWND hwnd, const wchar_t *text)
 {
-	size_t size = strlen(text) + 1;
+	size_t size = (wcslen(text) + 1) * sizeof(wchar_t);
 	HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, size);
 	if (!mem) return;
-	char *copy = GlobalLock(mem);
+	void *copy = GlobalLock(mem);
 	if (copy) {
 		memcpy(copy, text, size);
 		GlobalUnlock(mem);
 		if (OpenClipboard(hwnd)) {
-			if (EmptyClipboard() && SetClipboardData(CF_TEXT, mem))
+			if (EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, mem))
 				mem = NULL; /* The clipboard owns the allocation. */
 			CloseClipboard();
 		}
 	}
 	if (mem) GlobalFree(mem);
+}
+
+LPSTR cert_subject_name(PCCERT_CONTEXT cert, BOOL reverse)
+{
+	DWORD format = CERT_X500_NAME_STR | (reverse ? CERT_NAME_STR_REVERSE_FLAG : 0);
+	PCERT_NAME_BLOB subject = &cert->pCertInfo->Subject;
+	DWORD size = CertNameToStrA(X509_ASN_ENCODING, subject, format, NULL, 0);
+	if (!size) return NULL;
+
+	char *name = snewn(size, char);
+	if (CertNameToStrA(X509_ASN_ENCODING, subject, format, name, size) != size)
+	{
+		sfree(name);
+		return NULL;
+	}
+	return name;
 }
 
 LPSTR cert_subject_string(LPCSTR szCert)
@@ -350,19 +376,9 @@ LPSTR cert_subject_string(LPCSTR szCert)
 	HCERTSTORE hCertStore = NULL;
 	if (cert_load_cert(szCert, &pCertContext, &hCertStore) == FALSE) return NULL;
 
-	// get name size
-	DWORD iSize = 0;
-	iSize = CertNameToStr(X509_ASN_ENCODING, &pCertContext->pCertInfo->Subject,
-		CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG, NULL, iSize);
-
-	// allocate and retrieve name
-	LPSTR szName = snewn(iSize, CHAR);
-	CertNameToStr(X509_ASN_ENCODING, &pCertContext->pCertInfo->Subject,
-		CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG, szName, iSize);
-
-	// clean and return
+	LPSTR szName = cert_subject_name(pCertContext, TRUE);
 	CertFreeCertificateContext(pCertContext);
-	CertCloseStore(hCertStore, 0);
+	if (hCertStore) CertCloseStore(hCertStore, 0);
 	return szName;
 }
 
@@ -379,7 +395,7 @@ VOID cert_display_cert(LPCSTR szCert, HWND hWnd)
 
 	// cleanup
 	CertFreeCertificateContext(pCertContext);
-	CertCloseStore(hCertStore, 0);
+	if (hCertStore) CertCloseStore(hCertStore, 0);
 }
 
 BOOL cert_check_x509_usage(PCCERT_CONTEXT pCertContext, PBOOL pbFoundSmartCardLogon)
@@ -449,38 +465,30 @@ BOOL cert_check_valid(LPCSTR szIden, PCCERT_CONTEXT pCertContext)
 	if (!cert_check_x509_usage(pCertContext, &bFoundSmartCardLogon))
 		return FALSE;
 
-	// verify any excluded certificates are ignored
-	LPSTR sIgnoredCertName = cert_ignore_cert_name(NULL);
-	BOOL bIgnoredCertNameMatch = FALSE;
-	if (strlen(sIgnoredCertName) > 0)
+	// Ignore configured subject fragments in the certificate's original name order.
+	BOOL subjectExcluded = FALSE;
+	char *ignoredName = get_reg_sz_simple(HKEY_CURRENT_USER, PUTTY_REG_POS, "IgnoreCertName");
+	if (ignoredName && *ignoredName)
 	{
-		DWORD iSize = CertNameToStr(X509_ASN_ENCODING, &pCertContext->pCertInfo->Subject, CERT_X500_NAME_STR, NULL, 0);
-		if (iSize > 0)
+		char *subject = cert_subject_name(pCertContext, FALSE);
+		if (subject)
 		{
-			LPSTR sSubjectName = malloc(iSize);
-			if (CertNameToStr(X509_ASN_ENCODING, &pCertContext->pCertInfo->Subject, CERT_X500_NAME_STR, sSubjectName, iSize) == iSize)
-			{
-				bIgnoredCertNameMatch = strstr(_strupr(sSubjectName), _strupr(sIgnoredCertName)) != NULL;
-			}
-			free(sSubjectName);
+			_strupr(subject);
+			_strupr(ignoredName);
+			subjectExcluded = strstr(subject, ignoredName) != NULL;
+			sfree(subject);
 		}
 	}
-	free(sIgnoredCertName);
-	if (bIgnoredCertNameMatch) return FALSE;
+	sfree(ignoredName);
+	if (subjectExcluded) return FALSE;
 
-	// verify only smartcard card eku if requested
-	if (cert_smartcard_certs_only(CERT_QUERY))
-	{
-		if (!bFoundSmartCardLogon) return FALSE;
-	}
+	// Apply the remaining selection filters before building a trust chain.
+	if (cert_smartcard_certs_only(CERT_QUERY) && !bFoundSmartCardLogon)
+		return FALSE;
 
-	// verify time validity if requested
-	DWORD iFlags = CERT_STORE_TIME_VALIDITY_FLAG;
-	if (cert_ignore_expired_certs(CERT_QUERY))
-	{
-		if (CertVerifySubjectCertificateContext(pCertContext, NULL, &iFlags) == TRUE && iFlags != 0)
-			return FALSE;
-	}
+	BOOL checkTime = cert_ignore_expired_certs(CERT_QUERY);
+	if (checkTime && CertVerifyTimeValidity(NULL, pCertContext->pCertInfo) != 0)
+		return FALSE;
 
 	// build and validate certificate chain
 	if (cert_trusted_certs_only(CERT_QUERY))
@@ -494,7 +502,7 @@ BOOL cert_check_valid(LPCSTR szIden, PCCERT_CONTEXT pCertContext)
 
 		// consider trusted if error was account offline crls
 		DWORD dwIgnoredErrors = CERT_TRUST_IS_OFFLINE_REVOCATION | CERT_TRUST_REVOCATION_STATUS_UNKNOWN;
-		if (!cert_ignore_expired_certs(CERT_QUERY))
+		if (!checkTime)
 		{
 			// tolerate chain time errors only when not filtering expired certs
 			dwIgnoredErrors |= CERT_TRUST_IS_NOT_TIME_VALID | CERT_TRUST_IS_NOT_TIME_NESTED;
@@ -509,34 +517,38 @@ BOOL cert_check_valid(LPCSTR szIden, PCCERT_CONTEXT pCertContext)
 
 int cert_all_certs(LPSTR** pszCert)
 {
-	// get a handle to the cert store
-	LPCSTR sStoreType[2] = { IDEN_CAPI, IDEN_FIDO };
-	HCERTSTORE hCertStore[2] =
-	{
-			cert_capi_get_cert_store(),
-			cert_fido_get_cert_store()
+	// Pair each store with the provider that interprets its certificate properties.
+	const struct {
+		LPCSTR provider;
+		HCERTSTORE store;
+	} sources[] = {
+		{ IDEN_CAPI, cert_capi_get_cert_store() },
+		{ IDEN_FIDO, cert_fido_get_cert_store() }
 	};
 
-	// find certificates matching our criteria
-	size_t iCertNum = 0;
-	for (int iStore = 0; iStore < _countof(hCertStore); iStore++)
+	// Find certificates matching our criteria.
+	size_t count = 0, capacity = 0;
+	for (size_t i = 0; i < _countof(sources); i++)
 	{
-		PCCERT_CONTEXT pCertContext = NULL;
-		while ((pCertContext = CertEnumCertificatesInStore(hCertStore[iStore], pCertContext)) != NULL)
+		HCERTSTORE store = sources[i].store;
+		if (!store) continue;
+
+		PCCERT_CONTEXT cert = NULL;
+		while ((cert = CertEnumCertificatesInStore(store, cert)) != NULL)
 		{
-			// ignore invalid certs based on settings
-			if (!cert_check_valid(sStoreType[iStore], pCertContext)) continue;
+			// Ignore invalid certificates based on settings.
+			if (!cert_check_valid(sources[i].provider, cert)) continue;
 
-			// count cert and [re]allocate the return string array
-			*pszCert = snrealloc(*pszCert, iCertNum + 1, sizeof(LPSTR));
-			(*pszCert)[iCertNum++] = cert_get_cert_thumbprint(sStoreType[iStore], pCertContext);
+			LPSTR selector = cert_get_cert_thumbprint(sources[i].provider, cert);
+			if (!selector) continue;
+
+			sgrowarray(*pszCert, capacity, count);
+			(*pszCert)[count++] = selector;
 		}
-
-		// cleanup and return
-		CertCloseStore(hCertStore[iStore], 0);
+		CertCloseStore(store, 0);
 	}
 
-	return (int)iCertNum;
+	return (int)count;
 }
 
 PVOID cert_prompt_pin(BOOL bWide)
@@ -568,7 +580,8 @@ PVOID cert_prompt_pin(BOOL bWide)
 			WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, szPassword, -1,
 				szPasswordUtf8, iPasswordUtf8, NULL, NULL) == iPasswordUtf8)
 		{
-			szReturn = _strdup(szPasswordUtf8);
+			szReturn = szPasswordUtf8;
+			szPasswordUtf8 = NULL;
 		}
 		if (szPasswordUtf8 != NULL)
 		{
@@ -674,55 +687,24 @@ void cert_cache_pin(LPCSTR szCert, BOOL bWide, const void *szPin)
 	PinCacheList = hItem;
 }
 
-VOID cert_registry_setting_set(LPCSTR sSetting, CERT_SETCMD iCommand)
+static BOOL cert_registry_setting(LPCSTR setting, CERT_SETCMD command)
 {
-	const DWORD iSetting = (iCommand == CERT_SET) ? TRUE : FALSE;
-	RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, sSetting, REG_DWORD, &iSetting, sizeof(DWORD));
-}
-
-BOOL cert_registry_setting_load(LPCSTR sSetting, DWORD iDefault, CERT_SETCMD bPolicy)
-{
-	DWORD iSetting = 0;
-	DWORD iSettingSize = sizeof(iSetting);
-	if (RegGetValue(HKEY_LOCAL_MACHINE, PUTTY_REG_POS, sSetting,
-		RRF_RT_REG_DWORD, NULL, &iSetting, &iSettingSize) == ERROR_SUCCESS)
+	if (command == CERT_SET || command == CERT_UNSET)
 	{
-		if (bPolicy == CERT_ENFORCED) return TRUE;
-		return iSetting;
+		DWORD enabled = command == CERT_SET;
+		RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, setting, REG_DWORD, &enabled, sizeof(enabled));
 	}
-	if (bPolicy == CERT_ENFORCED) return FALSE;
 
-	if (RegGetValue(HKEY_CURRENT_USER, PUTTY_REG_POS, sSetting,
-		RRF_RT_REG_DWORD, NULL, &iSetting, &iSettingSize) == ERROR_SUCCESS)
-	{
-		return iSetting != 0;
-	}
-	return iDefault;
-}
+	// Machine policy takes precedence over the user's preference.
+	DWORD value = 0, size = sizeof(value);
+	BOOL hasPolicy = RegGetValue(HKEY_LOCAL_MACHINE, PUTTY_REG_POS, setting,
+		RRF_RT_REG_DWORD, NULL, &value, &size) == ERROR_SUCCESS;
+	if (command == CERT_ENFORCED) return hasPolicy;
+	if (hasPolicy) return value != 0;
 
-static BOOL cert_registry_setting(LPCSTR sSetting, CERT_SETCMD iCommand)
-{
-	if (iCommand & (CERT_SET | CERT_UNSET)) cert_registry_setting_set(sSetting, iCommand);
-	return cert_registry_setting_load(sSetting, FALSE, iCommand);
-}
-
-VOID cert_registry_setting_set_str(LPCSTR sSetting, LPCSTR sValue)
-{
-	RegSetKeyValue(HKEY_CURRENT_USER, PUTTY_REG_POS, sSetting, REG_SZ, sValue, strlen(sValue) + 1);
-}
-
-LPCSTR cert_registry_setting_load_str(LPCSTR sSetting, LPCSTR sDefault)
-{
-	LPCSTR sReturn = NULL;
-	DWORD iReturnSize = 0;
-	if (RegGetValue(HKEY_CURRENT_USER, PUTTY_REG_POS, sSetting,
-		RRF_RT_REG_SZ, NULL, NULL, &iReturnSize) == ERROR_SUCCESS &&
-		RegGetValue(HKEY_CURRENT_USER, PUTTY_REG_POS, sSetting,
-			RRF_RT_REG_SZ, NULL, (sReturn = malloc(iReturnSize)), &iReturnSize) == ERROR_SUCCESS)
-	{
-		return sReturn;
-	}
-	else return _strdup(sDefault);
+	size = sizeof(value);
+	return RegGetValue(HKEY_CURRENT_USER, PUTTY_REG_POS, setting,
+		RRF_RT_REG_DWORD, NULL, &value, &size) == ERROR_SUCCESS && value != 0;
 }
 
 BOOL cert_trusted_certs_only(CERT_SETCMD iCommand)
@@ -792,65 +774,40 @@ DWORD cert_menu_flags(BOOL(*func)(CERT_SETCMD iCommand))
 	return flags;
 }
 
-LPCSTR cert_ignore_cert_name(LPCSTR sValue)
-{
-	const LPSTR sSetting = "IgnoreCertName";
-	if (sValue != NULL) cert_registry_setting_set_str(sSetting, sValue);
-	return cert_registry_setting_load_str(sSetting, "");
-}
-
 BOOL cert_cmdline_parse(LPCSTR sCommand)
 {
-	if (!strcmp(sCommand, "-autoload") || !strcmp(sCommand, "-autoloadoff"))
-	{
-		cert_auto_load_certs((!strcmp(sCommand, "-autoload")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-savecertlist") || !strcmp(sCommand, "-savecertlistoff"))
-	{
-		cert_save_cert_list_enabled((!strcmp(sCommand, "-savecertlist")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-forcepincache") || !strcmp(sCommand, "-forcepincacheoff"))
-	{
-		cert_cache_enabled((!strcmp(sCommand, "-forcepincache")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-forgetpinonremoval") || !strcmp(sCommand, "-forgetpinonremovaloff"))
-	{
-		cert_forget_pin_on_removal((!strcmp(sCommand, "-forgetpinonremoval")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-certauthprompting") || !strcmp(sCommand, "-certauthpromptingoff"))
-	{
-		cert_auth_prompting((!strcmp(sCommand, "-certauthprompting")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-smartcardlogoncertsonly") || !strcmp(sCommand, "-smartcardlogoncertsonlyoff"))
-	{
-		cert_smartcard_certs_only((!strcmp(sCommand, "-smartcardlogoncertsonly")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-trustedcertsonly") || !strcmp(sCommand, "-trustedcertsonlyoff"))
-	{
-		cert_trusted_certs_only((!strcmp(sCommand, "-trustedcertsonly")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-ignoreexpiredcerts") || !strcmp(sCommand, "-ignoreexpiredcertsoff"))
-	{
-		cert_ignore_expired_certs((!strcmp(sCommand, "-ignoreexpiredcerts")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-allowanycert") || !strcmp(sCommand, "-allowanycertoff"))
-	{
-		cert_allow_any_cert((!strcmp(sCommand, "-allowanycert")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-x509") || !strcmp(sCommand, "-x509off"))
-	{
-		cert_auth_x509_enabled((!strcmp(sCommand, "-x509")) ? CERT_SET : CERT_UNSET);
-	}
-	else if (!strcmp(sCommand, "-providerkeysfirst") || !strcmp(sCommand, "-providerkeysfirstoff"))
-	{
-		cert_provider_keys_first((!strcmp(sCommand, "-providerkeysfirst")) ? CERT_SET : CERT_UNSET);
-	}
-	else
-	{
-		return FALSE;
-	}
+	static const struct {
+		LPCSTR option;
+		BOOL (*setting)(CERT_SETCMD);
+	} options[] = {
+		{ "-autoload", cert_auto_load_certs },
+		{ "-savecertlist", cert_save_cert_list_enabled },
+		{ "-forcepincache", cert_cache_enabled },
+		{ "-forgetpinonremoval", cert_forget_pin_on_removal },
+		{ "-certauthprompting", cert_auth_prompting },
+		{ "-smartcardlogoncertsonly", cert_smartcard_certs_only },
+		{ "-trustedcertsonly", cert_trusted_certs_only },
+		{ "-ignoreexpiredcerts", cert_ignore_expired_certs },
+		{ "-allowanycert", cert_allow_any_cert },
+		{ "-x509", cert_auth_x509_enabled },
+		{ "-providerkeysfirst", cert_provider_keys_first },
+	};
 
-	return TRUE;
+	// Only an exact option or its "off" form changes persistent settings.
+	for (size_t i = 0; i < _countof(options); i++)
+	{
+		if (!strstartswith(sCommand, options[i].option)) continue;
+
+		LPCSTR suffix = sCommand + strlen(options[i].option);
+		if (!*suffix)
+			options[i].setting(CERT_SET);
+		else if (!strcmp(suffix, "off"))
+			options[i].setting(CERT_UNSET);
+		else
+			continue;
+		return TRUE;
+	}
+	return FALSE;
 }
 
 #endif // PUTTY_CAC
