@@ -66,6 +66,36 @@ static BOOL cert_capi_open_ncrypt_key(PCCERT_CONTEXT pCertCtx, PCRYPT_KEY_PROV_I
 	return FALSE;
 }
 
+// certs whose cached pin was cleared since a token was last removed; NULL until one is removed
+static strbuf* ClearedCerts = NULL;
+
+void cert_capi_expire_pins(void)
+{
+	if (ClearedCerts == NULL) ClearedCerts = strbuf_new();
+	strbuf_clear(ClearedCerts);
+}
+
+// Clear a pin that Windows cached for a smart card key before a token was removed.
+static void cert_capi_clear_expired_pin(LPCSTR szCert, NCRYPT_PROV_HANDLE hProvider, NCRYPT_KEY_HANDLE hKey)
+{
+	if (ClearedCerts == NULL) return;
+	for (LPCSTR szItem = ClearedCerts->s; *szItem != '\0'; szItem += strlen(szItem) + 1)
+	{
+		if (strcmp(szItem, szCert) == 0) return;
+	}
+
+	// other vendors' providers may not treat a null pin as a request to clear the cache
+	WCHAR szProvider[128];
+	DWORD iSize = 0;
+	if (NCryptGetProperty(hProvider, NCRYPT_NAME_PROPERTY,
+			(PBYTE)szProvider, sizeof(szProvider), &iSize, 0) == ERROR_SUCCESS &&
+		wcscmp(szProvider, MS_SMART_CARD_KEY_STORAGE_PROVIDER) == 0 &&
+		NCryptSetProperty(hKey, NCRYPT_PIN_PROPERTY, NULL, 0, 0) == ERROR_SUCCESS)
+	{
+		put_asciz(ClearedCerts, szCert);
+	}
+}
+
 void cert_capi_load_cert(LPCSTR szCert, PCCERT_CONTEXT* ppCertCtx, HCERTSTORE* phStore)
 {
 	HCERTSTORE hStore = cert_capi_get_cert_store();
@@ -166,9 +196,10 @@ BOOL cert_capi_test_hash(LPCSTR szCert, DWORD iHashRequest)
 BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDataToSignLen, int* iSigLen, LPCSTR sHashAlgName)
 {
 	// use flags to determine requested signature hash algorithm
-	DWORD iHashAlg;
-	LPCWSTR sHashAlgId;
-	if (!cert_hash_alg(sHashAlgName, 0, &iHashAlg, &sHashAlgId))
+	const cert_mldsa_params *mldsa = cert_mldsa_by_alg(userkey->key->vt);
+	DWORD iHashAlg = 0;
+	LPCWSTR sHashAlgId = NULL;
+	if (!mldsa && !cert_hash_alg(sHashAlgName, 0, &iHashAlg, &sHashAlgId))
 		return NULL;
 
 	// get a handle to the certificate
@@ -192,6 +223,9 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 	{
 		LPBYTE pSig = NULL;
 		DWORD iSig = 0;
+		void *pin = NULL;
+		size_t pinSize = 0;
+		BOOL widePin = FALSE, pinAccepted = FALSE, providerPrompt = FALSE;
 
 		HCRYPTPROV_OR_NCRYPT_KEY_HANDLE hCryptProv = 0;
 		NCRYPT_KEY_HANDLE hNCryptKey = 0;
@@ -199,13 +233,17 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 
 		if (cert_capi_open_ncrypt_key(pCertCtx, pProviderInfo, &hNCryptProv, &hNCryptKey))
 		{
+			cert_capi_clear_expired_pin(userkey->comment, hNCryptProv, hNCryptKey);
+
 			// set pin prompt
-			WCHAR* szPin = NULL;
-			if (cert_cache_enabled(CERT_QUERY) &&
-				(szPin = cert_pin(userkey->comment, TRUE, NULL, NULL)) != NULL)
+			widePin = TRUE;
+			if (cert_cache_enabled(CERT_QUERY) && (pin = cert_pin(userkey->comment, TRUE, NULL)) != NULL)
 			{
-				DWORD iLength = (1 + wcslen(szPin)) * sizeof(WCHAR);
-				(void)NCryptSetProperty(hNCryptKey, NCRYPT_PIN_PROPERTY, (PBYTE)szPin, iLength, 0);
+				pinSize = (wcslen(pin) + 1) * sizeof(WCHAR);
+				SECURITY_STATUS status = NCryptSetProperty(hNCryptKey, NCRYPT_PIN_PROPERTY, pin, (DWORD)pinSize, 0);
+				pinAccepted = status == ERROR_SUCCESS;
+				providerPrompt = status == NTE_NOT_SUPPORTED || status == NTE_INVALID_PARAMETER ||
+					status == ERROR_NOT_SUPPORTED;
 			}
 
 			// setup structure padding 
@@ -219,39 +257,36 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 				pPadInfo = &tInfo;
 			}
 
-			// hash and sign
-			DWORD iHashDataSize = 0;
-			LPBYTE pHashData = cert_get_hash(sHashAlgName, pDataToSign, iDataToSignLen, &iHashDataSize, FALSE);
-			if (pHashData != NULL &&
-				NCryptSignHash(hNCryptKey, pPadInfo, pHashData, iHashDataSize, NULL, 0, &iSig, iPadFlag) == ERROR_SUCCESS &&
-				NCryptSignHash(hNCryptKey, pPadInfo, pHashData, iHashDataSize, pSig = snewn(iSig, BYTE), iSig, &iSig, iPadFlag) == ERROR_SUCCESS)
+			// Pure ML-DSA takes the full SSH message and hashes it internally.
+			DWORD inputLen = iDataToSignLen;
+			LPBYTE digest = mldsa ? NULL :
+				cert_get_hash(sHashAlgName, pDataToSign, iDataToSignLen, &inputLen, FALSE);
+			LPBYTE input = mldsa ? (LPBYTE)pDataToSign : digest;
+			if (input && NCryptSignHash(hNCryptKey, pPadInfo, input, inputLen,
+					NULL, 0, &iSig, iPadFlag) == ERROR_SUCCESS &&
+				(!mldsa || iSig == mldsa->signature_len) &&
+				NCryptSignHash(hNCryptKey, pPadInfo, input, inputLen,
+					pSig = snewn(iSig, BYTE), iSig, &iSig, iPadFlag) == ERROR_SUCCESS)
 			{
 				pSignedData = pSig;
 				*iSigLen = iSig;
 				pSig = NULL;
-
-				// add pin to cache if cache is enabled
-				if (cert_cache_enabled(CERT_QUERY) && szPin != NULL)
-				{
-					cert_pin(userkey->comment, TRUE, szPin, NULL);
-				}
 			}
-
-			// cleanup hash structure and pin 
-			if (szPin != NULL) { SecureZeroMemory(szPin, (1 + wcslen(szPin)) * sizeof(WCHAR)); free(szPin); }
-			if (pHashData != NULL) { sfree(pHashData); }
+			sfree(digest);
 		}
-		else if (CryptAcquireContextW(&hCryptProv, pProviderInfo->pwszContainerName,
+		else if (!mldsa && CryptAcquireContextW(&hCryptProv, pProviderInfo->pwszContainerName,
 			pProviderInfo->pwszProvName, pProviderInfo->dwProvType,
 			(pProviderInfo->dwFlags & CRYPT_MACHINE_KEYSET) ? CRYPT_MACHINE_KEYSET : 0) != FALSE)
 		{
 			// set pin prompt
-			LPSTR szPin = NULL;
-			if (cert_cache_enabled(CERT_QUERY) &&
-				(szPin = cert_pin(userkey->comment, FALSE, NULL, NULL)) != NULL)
+			if (cert_cache_enabled(CERT_QUERY) && (pin = cert_pin(userkey->comment, FALSE, NULL)) != NULL)
 			{
-				CryptSetProvParam(hCryptProv, (pProviderInfo->dwKeySpec ==
-					AT_SIGNATURE) ? PP_SIGNATURE_PIN : PP_KEYEXCHANGE_PIN, (LPCBYTE)szPin, 0);
+				pinSize = strlen(pin) + 1;
+				pinAccepted = CryptSetProvParam(hCryptProv,
+					pProviderInfo->dwKeySpec == AT_SIGNATURE ? PP_SIGNATURE_PIN : PP_KEYEXCHANGE_PIN, pin, 0);
+				DWORD status = pinAccepted ? ERROR_SUCCESS : GetLastError();
+				providerPrompt = status == NTE_BAD_TYPE || status == NTE_NOT_SUPPORTED ||
+					status == ERROR_NOT_SUPPORTED || status == ERROR_INVALID_PARAMETER;
 			}
 
 			// CSP implementation
@@ -265,16 +300,7 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 				pSignedData = pSig;
 				*iSigLen = iSig;
 				pSig = NULL;
-
-				// add pin to cache if cache is enabled
-				if (cert_cache_enabled(CERT_QUERY) && szPin != NULL)
-				{
-					cert_pin(userkey->comment, FALSE, szPin, NULL);
-				}
 			}
-
-			// cleanup hash structure 
-			if (szPin != NULL) { SecureZeroMemory(szPin, (strlen(szPin) + 1) * sizeof(CHAR)); free(szPin); }
 			if (hHash != (ULONG_PTR)NULL) { CryptDestroyHash(hHash); }
 		}
 
@@ -283,6 +309,16 @@ BYTE* cert_capi_sign(struct ssh2_userkey* userkey, LPCBYTE pDataToSign, int iDat
 		if (hNCryptKey != 0) NCryptFreeObject(hNCryptKey);
 		if (hNCryptProv != 0) NCryptFreeObject(hNCryptProv);
 		if (pSig != NULL) sfree(pSig);
+
+		// Cache only a PIN accepted by a provider that completed the signature.
+		if (pin != NULL)
+		{
+			if (providerPrompt) cert_cache_pin(userkey->comment, widePin, NULL);
+			else if (pinAccepted && pSignedData) cert_cache_pin(userkey->comment, widePin, pin);
+			else cert_pin_clear(userkey->comment);
+			SecureZeroMemory(pin, pinSize);
+			free(pin);
+		}
 	}
 
 	// cleanup certificate handles and return

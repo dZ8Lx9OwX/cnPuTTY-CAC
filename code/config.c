@@ -13,6 +13,454 @@
 #ifdef PUTTY_CAC
 #include "cert_common.h"
 #include "cert_portable.h"
+
+struct cert_data {
+	dlgcontrol* cert_set_pkcs_button, * cert_set_fido_button, * cert_set_capi_button, * cert_clear_button, * cert_view_button,
+		* cert_thumbprint_text, * cert_copy_clipboard_button, * cert_auth_checkbox;
+};
+
+void cert_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
+{
+	Conf* conf = (Conf*)data;
+	struct cert_data* certd = (struct cert_data*)ctrl->context.p;
+
+	// use the clear button initialization to prepopulate the thumbprint field
+	if (ctrl == certd->cert_clear_button && event == EVENT_REFRESH)
+	{
+		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
+		if (cert_is_certpath(szCert))
+		{
+			dlg_text_set(certd->cert_thumbprint_text, dlg, szCert);
+		}
+	}
+
+	// handle copy clipboard button press
+	if (ctrl == certd->cert_copy_clipboard_button && event == EVENT_ACTION)
+	{
+		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
+		char* szKeyString = cert_key_string(szCert, GetKeyState(VK_SHIFT) >= 0);
+		if (szKeyString == NULL) return;
+		cert_copy_to_clipboard(dlg->hwnd, szKeyString);
+		sfree(szKeyString);
+	}
+
+	// handle view clipboard button press
+	if (ctrl == certd->cert_view_button && event == EVENT_ACTION)
+	{
+		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
+		cert_display_cert(szCert, NULL);
+	}
+
+	// handle certificate clear button press
+	if (ctrl == certd->cert_clear_button && event == EVENT_ACTION)
+	{
+		dlg_text_set(certd->cert_thumbprint_text, dlg, "<未选择证书/密钥>");
+		conf_set_str(conf, CONF_cert_fingerprint, "");
+		conf_set_bool(conf, CONF_cert_attempt_auth, 0);
+		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, 0);
+	}
+
+	// handle certificate set button press
+	const char* szProvider = ctrl == certd->cert_set_capi_button ? IDEN_CAPI :
+		ctrl == certd->cert_set_pkcs_button ? IDEN_PKCS :
+		ctrl == certd->cert_set_fido_button ? IDEN_FIDO : NULL;
+	if (szProvider != NULL && event == EVENT_ACTION)
+	{
+		char* szCert = cert_prompt(szProvider, FALSE, NULL);
+		if (szCert == NULL) return;
+		conf_set_str(conf, CONF_cert_fingerprint, szCert);
+		conf_set_bool(conf, CONF_cert_attempt_auth, 1);
+		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, 1);
+		if (ctrl == certd->cert_set_pkcs_button)
+		{
+			char* equals = strrchr(szCert, '=');
+			if (equals != NULL) *equals = '\0';
+		}
+		dlg_text_set(certd->cert_thumbprint_text, dlg, szCert);
+		sfree(szCert);
+	}
+}
+
+struct fido_data {
+	dlgcontrol* fido_create_key_button, * fido_delete_key_button, * fido_import_key_button, * fido_import_ssh_button,
+        * fido_clear_key_button, * fido_algo_combobox, * fido_display_text, * fido_app_text, * fido_verification_radio, * fido_resident_radio;
+};
+
+void fido_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
+{
+
+	Conf* conf = (Conf*)data;
+	struct fido_data* fidod = (struct fido_data*)ctrl->context.p;
+	static const char* szAlgTable[] = {
+		"ecdsa-sha2-nistp256",
+		"ecdsa-sha2-nistp384",
+		"ecdsa-sha2-nistp521",
+		"ssh-ed25519"
+	};
+
+	// handle fido key clear button press
+	if (ctrl == fidod->fido_clear_key_button && event == EVENT_ACTION)
+	{
+		fido_clear_keys();
+	}
+
+	// handle fido key import button press
+	if (ctrl == fidod->fido_import_key_button && event == EVENT_ACTION)
+	{
+		fido_import_keys();
+	}
+
+    // handle fido ssh key import button press
+    if (ctrl == fidod->fido_import_ssh_button && event == EVENT_ACTION)
+    {
+        char * szAppId = fido_import_openssh_key();
+        if (szAppId != NULL) 
+        {
+            // alert user of success and ask about assignment
+            if (MessageBoxW(NULL, L"FIDO OpenSSH 密钥导入成功，"\
+                L"并且已添加到 FIDO 缓存。你想把这个密钥分配到当前会话吗？",
+                L"FIDO OpenSSH 密钥导入成功", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) == IDYES)
+            {
+                char* szCert = dupprintf("FIDO:%s", szAppId);
+                conf_set_str(conf, CONF_cert_fingerprint, szCert);
+                conf_set_bool(conf, CONF_cert_attempt_auth, 1);
+                sfree(szCert);
+            }
+            sfree(szAppId);
+        }
+        else
+        {
+            MessageBoxW(NULL, L"没有选择文件或所选文件无法读取。",
+                L"FIDO OpenSSH 密钥导入失败", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
+        }
+    }
+
+	// handle fido key create button press
+	if (ctrl == fidod->fido_create_key_button && event == EVENT_ACTION)
+	{
+		// special alert about unusual types
+		const char* szAlgId = szAlgTable[dlg_listbox_index(fidod->fido_algo_combobox, dlg)];
+		if ((strcmp(szAlgId, "ecdsa-sha2-nistp384") == 0 || strcmp(szAlgId, "ecdsa-sha2-nistp521") == 0) &&
+			MessageBoxW(NULL, L"PuTTY CAC 支持某些算法，但大多数安全令牌并不支持。"\
+				L"因此，密钥创建可能会失败，或者即使你输入了正确的 PIN，也可能会在"\
+				L"创建过程中反复出现无法解决的 PIN 提示。你想继续吗？",
+				L"FIDO 密钥类型警告", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES) return;
+
+		// display name
+		char* szDisplayName = dlg_editbox_get(fidod->fido_display_text, dlg);
+		if (szDisplayName == NULL || strlen(szDisplayName) == 0) {
+			MessageBoxW(NULL, L"提供的显示名称无效。"\
+				L"这个值不能为空。"\
+				L"请检查这个值然后再试一次。",
+				L"FIDO 密钥创建参数无效", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
+			if (szDisplayName != NULL) sfree(szDisplayName);
+			return;
+		}
+
+		// sanity check on parameters
+		char* szAppId = dlg_editbox_get(fidod->fido_app_text, dlg);
+		if (szAppId == NULL || strstr(szAppId, "ssh:") != szAppId)
+		{
+			MessageBoxW(NULL, L"提供的应用名称无效。"\
+				L"出于兼容性原因，这个值必须以 'ssh:' 开头。"\
+				L"请检查这个值然后再试一次。",
+				L"FIDO 密钥创建参数无效", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
+			sfree(szDisplayName);
+			if (szAppId != NULL) sfree(szAppId);
+			return;
+		}
+
+		// fetch options from resident key and verification boxes
+		int bResidentKey = (dlg_radiobutton_get(fidod->fido_resident_radio, dlg) == 0);
+		int bVerificationRequired = (dlg_radiobutton_get(fidod->fido_verification_radio, dlg) == 1);
+
+		// attempt to create key
+		cert_set_busy_cursor(dlg->hwnd, TRUE);
+		HRESULT result = fido_create_key(szAlgId, szDisplayName, szAppId, bResidentKey, bVerificationRequired);
+		cert_set_busy_cursor(dlg->hwnd, FALSE);
+		if (result == S_OK)
+		{
+			// alert user of success and ask about assignment
+			if (MessageBoxW(NULL, L"FIDO 密钥创建成功，已添加到 FIDO 缓存中。"\
+				L"你想把新钥匙分配给当前会话吗？",
+				L"FIDO 密钥创建成功", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) == IDYES)
+			{
+				char* szCert = dupprintf("FIDO:%s", szAppId);
+				conf_set_str(conf, CONF_cert_fingerprint, szCert);
+				conf_set_bool(conf, CONF_cert_attempt_auth, 1);
+				sfree(szCert);
+			}
+		}
+		else if (FAILED(result)) MessageBoxW(NULL, L"PuTTY 无法创建或保存密钥。"
+			L"请检查令牌、PIN 码，以及在创建过程中保存的凭证是否有更改。",
+			L"FIDO 密钥创建失败", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
+
+		sfree(szDisplayName);
+		sfree(szAppId);
+	}
+
+	// handle fido key delete button press
+	if (ctrl == fidod->fido_delete_key_button && event == EVENT_ACTION)
+	{
+		fido_delete_key();
+	}
+
+	// handle key algorithm key combo box population
+	if (ctrl == fidod->fido_algo_combobox && event == EVENT_REFRESH)
+	{
+		dlg_update_start(ctrl, dlg);
+		dlg_listbox_clear(ctrl, dlg);
+		for (int iIndex = 0; iIndex < _countof(szAlgTable); iIndex++)
+			dlg_listbox_add(ctrl, dlg, szAlgTable[iIndex]);
+		dlg_listbox_select(ctrl, dlg, 0);
+		dlg_update_done(ctrl, dlg);
+	}
+
+	// default text for display name
+	if (ctrl == fidod->fido_display_text && event == EVENT_REFRESH)
+	{
+		dlg_editbox_set(ctrl, dlg, "SSH FIDO Key");
+	}
+
+	// default text for application name
+	if (ctrl == fidod->fido_app_text && event == EVENT_REFRESH)
+	{
+		dlg_editbox_set(ctrl, dlg, "ssh:");
+	}
+
+	// handle default radio bottom selection
+	if (ctrl == fidod->fido_resident_radio && event == EVENT_REFRESH ||
+		ctrl == fidod->fido_verification_radio && event == EVENT_REFRESH)
+	{
+		dlg_radiobutton_set(ctrl, dlg, 0);
+	}
+}
+
+struct capi_data {
+	dlgcontrol* capi_create_key_button, * capi_delete_key_button, * capi_provider_radio, * capi_algo_combobox,
+		* capi_name_text, * capi_no_expired_checkbox, * capi_smartcard_only_checkbox, * capi_trusted_certs_checkbox,
+		* cert_store_button;
+};
+
+void capi_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
+{
+	Conf* conf = (Conf*)data;
+
+	struct capi_data* capid = (struct capi_data*)ctrl->context.p;
+	static const char* szAlgTable[] = {
+		"rsa-1024",
+		"rsa-2048",
+		"rsa-3072",
+		"rsa-4096",
+		"ecdsa-sha2-nistp256",
+		"ecdsa-sha2-nistp384",
+		"ecdsa-sha2-nistp521",
+		"ssh-mldsa-44",
+		"ssh-mldsa-65",
+		"ssh-mldsa-87"
+	};
+
+	// handle certificate filter - ignore expired
+	if (ctrl == capid->capi_no_expired_checkbox && event == EVENT_REFRESH)
+		dlg_checkbox_set(ctrl, dlg, cert_ignore_expired_certs(CERT_QUERY));
+	if (ctrl == capid->capi_no_expired_checkbox && event == EVENT_VALCHANGE)
+		cert_ignore_expired_certs(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
+
+	// handle certificate filter - smartcard only expired
+	if (ctrl == capid->capi_smartcard_only_checkbox && event == EVENT_REFRESH)
+		dlg_checkbox_set(ctrl, dlg, cert_smartcard_certs_only(CERT_QUERY));
+	if (ctrl == capid->capi_smartcard_only_checkbox && event == EVENT_VALCHANGE)
+		cert_smartcard_certs_only(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
+
+	// handle certificate filter - trusted only
+	if (ctrl == capid->capi_trusted_certs_checkbox && event == EVENT_REFRESH)
+		dlg_checkbox_set(ctrl, dlg, cert_trusted_certs_only(CERT_QUERY));
+	if (ctrl == capid->capi_trusted_certs_checkbox && event == EVENT_VALCHANGE)
+		cert_trusted_certs_only(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
+
+	// handle key algorithm key combo box population
+	if (ctrl == capid->capi_algo_combobox && event == EVENT_REFRESH)
+	{
+		dlg_update_start(ctrl, dlg);
+		dlg_listbox_clear(ctrl, dlg);
+		for (int iIndex = 0; iIndex < _countof(szAlgTable); iIndex++)
+		{
+			const cert_mldsa_params *set = cert_mldsa_by_name(szAlgTable[iIndex]);
+			if (set && !CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, (void *)set->oid,
+				CRYPT_PUBKEY_ALG_OID_GROUP_ID | CRYPT_OID_DISABLE_SEARCH_DS_FLAG)) continue;
+			dlg_listbox_addwithid(ctrl, dlg, szAlgTable[iIndex], iIndex);
+		}
+		dlg_listbox_select(ctrl, dlg, 1);
+		dlg_update_done(ctrl, dlg);
+	}
+
+	// handle capi key create button press
+	if (ctrl == capid->capi_create_key_button && event == EVENT_ACTION)
+	{
+        // fetch options for provider type
+        int bHardwareToken = (dlg_radiobutton_get(capid->capi_provider_radio, dlg) == 0);
+
+		// special alert about unusual types
+		int index = dlg_listbox_index(capid->capi_algo_combobox, dlg);
+		if (index < 0) return;
+		const char* szAlgId = szAlgTable[dlg_listbox_getid(capid->capi_algo_combobox, dlg, index)];
+		if (bHardwareToken && (strcmp(szAlgId, "rsa-4096") == 0 ||
+			strcmp(szAlgId, "ecdsa-sha2-nistp521") == 0 || cert_mldsa_by_name(szAlgId)) &&
+			MessageBoxW(NULL, L"PuTTY CAC 支持所选算法，但许多安全令牌"\
+				L"不支持。因此，密钥创建可能会失败。你想继续吗？",
+				L"CAPI 密钥类型警告", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES) return;
+
+		char* szSubjectName = dlg_editbox_get(capid->capi_name_text, dlg);
+		if (strlen(szSubjectName) == 0)
+		{
+			MessageBoxW(NULL, L"你必须为证书指定一个主体名称。",
+				L"没有主体名称", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
+			sfree(szSubjectName);
+			return;
+		}
+
+        // attempt to create certificate
+        cert_set_busy_cursor(dlg->hwnd, TRUE);
+        char* szCert = cert_capi_create_key(szAlgId, szSubjectName, bHardwareToken);
+        cert_set_busy_cursor(dlg->hwnd, FALSE);
+        if (szCert != NULL)
+        {
+            if (MessageBoxW(NULL, L"证书已成功创建。"\
+                L"你想把新证书分配给当前会话吗？",
+                L"CAPI 证书创建成功", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) == IDYES)
+            {
+                conf_set_str(conf, CONF_cert_fingerprint, szCert);
+                conf_set_bool(conf, CONF_cert_attempt_auth, 1);                   
+            }
+            sfree(szCert);
+        }
+        else
+        {
+            MessageBoxW(NULL, L"PuTTY 无法创建证书。"\
+                L"对于硬件令牌，请确认已连接 "\
+                L"兼容的令牌。你也可能输入了错误"\
+                L"的 PIN，或者令牌不支持所选算法。",
+                L"CAPI 证书创建失败", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
+        }
+
+		sfree(szSubjectName);
+	}
+
+	// handle capi key delete button press
+	if (ctrl == capid->capi_delete_key_button && event == EVENT_ACTION)
+	{
+		char* szCert = cert_prompt(IDEN_CAPI, FALSE,
+			L"选择要删除的 CAPI 密钥。如果此密钥在智能卡或"\
+			L"令牌上，PuTTY 也会尝试从那里删除它。");
+		if (szCert == NULL) return;
+
+		cert_capi_delete_key(szCert);
+		sfree(szCert);
+	}
+
+	// handle oepn certificate store button press
+	if (ctrl == capid->cert_store_button && event == EVENT_ACTION)
+	{
+		ShellExecuteW(NULL, L"open", L"certmgr.msc", NULL, NULL, SW_SHOWNORMAL);
+	}
+
+	// handle default radio bottom selection
+	if (ctrl == capid->capi_provider_radio && event == EVENT_REFRESH)
+	{
+		dlg_radiobutton_set(ctrl, dlg, 0);
+	}
+}
+
+void cert_x509_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
+{
+	// Global setting shared by PuTTY and Pageant, not per-session
+	if (event == EVENT_REFRESH)
+		dlg_checkbox_set(ctrl, dlg, cert_auth_x509_enabled(CERT_QUERY));
+	if (event == EVENT_VALCHANGE)
+		cert_auth_x509_enabled(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
+}
+
+struct portable_data {
+	dlgcontrol* portable_export_button;
+	dlgcontrol* portable_import_button;
+	dlgcontrol* portable_path_text;
+};
+
+void portable_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
+{
+	struct portable_data* portd = (struct portable_data*)ctrl->context.p;
+	(void)data;
+
+	if (ctrl == portd->portable_export_button && event == EVENT_REFRESH)
+	{
+		WCHAR sPathW[MAX_PATH];
+		char sPathA[MAX_PATH];
+		if (cert_portable_get_settings_path(sPathW))
+			WideCharToMultiByte(CP_ACP, 0, sPathW, -1, sPathA, sizeof(sPathA), NULL, NULL);
+		else
+			strcpy(sPathA, "<path unavailable>");
+		dlg_text_set(portd->portable_path_text, dlg, sPathA);
+	}
+
+	if (ctrl == portd->portable_export_button && event == EVENT_ACTION)
+	{
+		if (cert_portable_enabled())
+		{
+			MessageBoxW(NULL,
+				L"无法导出设置，因为 putty.dat 已经存在。\n\n"
+				L"关闭所有 PuTTY-CAC 程序，然后在导出注册表设置之前删除或重命名 putty.dat。",
+				L"PuTTY-CAC", MB_OK | MB_ICONINFORMATION);
+			return;
+		}
+
+		if (cert_portable_export())
+		{
+			if (MessageBoxW(NULL,
+					L"设置已成功导出到 putty.dat。\n\n"
+					L"重启 PuTTY 开始使用便携设置文件吗？",
+					L"PuTTY-CAC", MB_YESNO | MB_ICONQUESTION) == IDYES)
+			{
+				WCHAR sExe[MAX_PATH];
+				STARTUPINFOW si = { .cb = sizeof(si) };
+				PROCESS_INFORMATION pi = {0};
+				if (GetModuleFileNameW(NULL, sExe, MAX_PATH) > 0)
+					CreateProcessW(sExe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+				ExitProcess(0);
+			}
+		}
+		else
+			MessageBoxW(NULL, L"导出设置到 putty.dat 失败。",
+				L"PuTTY-CAC", MB_OK | MB_ICONERROR);
+	}
+
+	if (ctrl == portd->portable_import_button && event == EVENT_ACTION)
+	{
+		if (!cert_portable_settings_exists())
+		{
+			MessageBoxW(NULL,
+				L"无法导入设置，因为 putty.dat 文件不存在。",
+				L"PuTTY-CAC", MB_OK | MB_ICONINFORMATION);
+			return;
+		}
+
+		if (MessageBoxW(NULL,
+				L"把 putty.dat 的设置导入到 Windows 注册表里吗？\n\n"
+				L"HKCU\\Software\\SimonTatham 下的现有设置将被更新。\n\n"
+				L"警告：只要 putty.dat 存在，PuTTY-CAC 将继续使用它。"
+				L"关闭所有 PuTTY 程序，然后删除或重命名 putty.dat，"
+				L"导入的注册表设置才能生效。",
+				L"PuTTY-CAC", MB_YESNO | MB_ICONQUESTION) == IDYES)
+		{
+			if (cert_portable_import())
+				MessageBoxW(NULL, L"配置已成功从 putty.dat 导入。",
+					L"PuTTY-CAC", MB_OK | MB_ICONINFORMATION);
+			else
+				MessageBoxW(NULL,
+					L"导入设置失败。请确保 putty.dat 文件存在且有效。",
+					L"PuTTY-CAC", MB_OK | MB_ICONERROR);
+		}
+	}
+}
 #endif // PUTTY_CAC
 
 #define PRINTER_DISABLED_STRING "无输出(禁止打印)"
@@ -790,472 +1238,6 @@ struct sessionsaver_data {
     bool midsession;
     char *savedsession;     /* the current contents of ssd->editbox */
 };
-
-#ifdef PUTTY_CAC
-struct cert_data {
-	dlgcontrol* cert_set_pkcs_button, * cert_set_fido_button, * cert_set_capi_button, * cert_clear_button, * cert_view_button,
-		* cert_thumbprint_text, * cert_copy_clipboard_button, * cert_auth_checkbox;
-};
-
-void cert_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
-{
-	Conf* conf = (Conf*)data;
-	struct cert_data* certd = (struct cert_data*)ctrl->context.p;
-
-	// use the clear button initialization to prepopulate the thumbprint field
-	if (ctrl == certd->cert_clear_button && event == EVENT_REFRESH)
-	{
-		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
-		if (cert_is_certpath(szCert))
-		{
-			dlg_text_set(certd->cert_thumbprint_text, dlg, szCert);
-		}
-	}
-
-	// handle copy clipboard button press
-	if (ctrl == certd->cert_copy_clipboard_button && event == EVENT_ACTION)
-	{
-		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
-		char* szKeyString = cert_key_string(szCert, GetKeyState(VK_SHIFT) >= 0);
-		if (szKeyString == NULL) return;
-        write_aclip(NULL, CLIP_SYSTEM, szKeyString, strlen(szKeyString));
-		sfree(szKeyString);
-	}
-
-	// handle view clipboard button press
-	if (ctrl == certd->cert_view_button && event == EVENT_ACTION)
-	{
-		char* szCert = conf_get_str(conf, CONF_cert_fingerprint);
-		cert_display_cert(szCert, NULL);
-	}
-
-	// handle certificate clear button press
-	if (ctrl == certd->cert_clear_button && event == EVENT_ACTION)
-	{
-		dlg_text_set(certd->cert_thumbprint_text, dlg, "<已清除证书/密钥选定项>");
-		conf_set_str(conf, CONF_cert_fingerprint, "");
-		conf_set_bool(conf, CONF_cert_attempt_auth, 0);
-		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, 0);
-	}
-
-	// handle certificate set button press
-	const char* szProvider = ctrl == certd->cert_set_capi_button ? IDEN_CAPI :
-		ctrl == certd->cert_set_pkcs_button ? IDEN_PKCS :
-		ctrl == certd->cert_set_fido_button ? IDEN_FIDO : NULL;
-	if (szProvider != NULL && event == EVENT_ACTION)
-	{
-		char* szCert = cert_prompt(szProvider, FALSE, NULL);
-		if (szCert == NULL) return;
-		conf_set_str(conf, CONF_cert_fingerprint, szCert);
-		conf_set_bool(conf, CONF_cert_attempt_auth, 1);
-		dlg_checkbox_set(certd->cert_auth_checkbox, dlg, 1);
-		if (ctrl == certd->cert_set_pkcs_button)
-		{
-			char* equals = strrchr(szCert, '=');
-			if (equals != NULL) *equals = '\0';
-		}
-		dlg_text_set(certd->cert_thumbprint_text, dlg, szCert);
-		sfree(szCert);
-	}
-}
-
-struct fido_data {
-	dlgcontrol* fido_create_key_button, * fido_delete_key_button, * fido_import_key_button, * fido_import_ssh_button,
-        * fido_clear_key_button, * fido_algo_combobox, * fido_display_text, * fido_app_text, * fido_verification_radio, * fido_resident_radio;
-};
-
-void fido_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
-{
-
-	Conf* conf = (Conf*)data;
-	struct fido_data* fidod = (struct fido_data*)ctrl->context.p;
-	static const char* szAlgTable[] = {
-		"ecdsa-sha2-nistp256",
-		"ecdsa-sha2-nistp384",
-		"ecdsa-sha2-nistp521",
-		"ssh-ed25519"
-	};
-
-	// handle fido key clear button press
-	if (ctrl == fidod->fido_clear_key_button && event == EVENT_ACTION)
-	{
-		fido_clear_keys();
-	}
-
-	// handle fido key import button press
-	if (ctrl == fidod->fido_import_key_button && event == EVENT_ACTION)
-	{
-		fido_import_keys();
-	}
-
-    // handle fido ssh key import button press
-    if (ctrl == fidod->fido_import_ssh_button && event == EVENT_ACTION)
-    {
-        char * szAppId = fido_import_openssh_key();
-        if (szAppId != NULL) 
-        {
-            // alert user of success and ask about assignment
-            if (MessageBoxW(NULL, L"FIDO OpenSSH密钥导入成功" \
-                L"并且已添加到FIDO缓存中。是否要将密钥分配给当前会话？？",
-                L"FIDO OpenSSH密钥导入成功", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) == IDYES)
-            {
-                char* szCert = dupprintf("FIDO:%s", szAppId);
-                conf_set_str(conf, CONF_cert_fingerprint, szCert);
-                conf_set_bool(conf, CONF_cert_attempt_auth, 1);
-                sfree(szCert);
-            }
-            sfree(szAppId);
-        }
-        else
-        {
-            MessageBoxW(NULL, L"未选择文件或无法读取所选文件。",
-                L"FIDO OpenSSH密钥导入失败", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
-        }
-    }
-
-	// handle fido key create button press
-	if (ctrl == fidod->fido_create_key_button && event == EVENT_ACTION)
-	{
-		// special alert about unusual types
-		const char* szAlgId = szAlgTable[dlg_listbox_index(fidod->fido_algo_combobox, dlg)];
-		if ((strcmp(szAlgId, "ecdsa-sha2-nistp384") == 0 || strcmp(szAlgId, "ecdsa-sha2-nistp521") == 0) &&
-			MessageBoxW(NULL, L"PuTTY CAC支持所选算法，但大多数安全令牌不支持。" \
-				L"因此，即使您输入了正确的PIN码，密钥创建仍可能会失败，或者您可能会" \
-				L"在创建过程中看到重复的、无法解析的PIN提示。您是否还要继续？？",
-				L"FIDO密钥类型警告", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES) return;
-
-		// display name
-		char* szDisplayName = dlg_editbox_get(fidod->fido_display_text, dlg);
-		if (szDisplayName == NULL || strlen(szDisplayName) == 0) {
-			MessageBoxW(NULL, L"提供的显示名称值无效。" \
-				L"此值不能为空。" \
-				L"请检查此值并重试。",
-				L"FIDO 密钥创建参数无效", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
-			if (szDisplayName != NULL) sfree(szDisplayName);
-			return;
-		}
-
-		// sanity check on parameters
-		char* szAppId = dlg_editbox_get(fidod->fido_app_text, dlg);
-		if (szAppId == NULL || strstr(szAppId, "ssh:") != szAppId)
-		{
-			MessageBoxW(NULL, L"为应用程序名称提供的值无效。" \
-				L"出于兼容性原因，此值必须以'ssh:'开头。" \
-				L"请检查此值，然后重试。",
-				L"FIDO 密钥创建参数无效", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
-			sfree(szDisplayName);
-			if (szAppId != NULL) sfree(szAppId);
-			return;
-		}
-
-		// first see if a duplicate key exists
-		char* szCertDupCheck = dupprintf("FIDO:%s", szAppId);
-		PCERT_CONTEXT pCert = NULL;
-		HCERTSTORE hCertStore = NULL;
-		BOOL bKeyExists = cert_load_cert(szCertDupCheck, &pCert, &hCertStore);
-		sfree(szCertDupCheck);
-		if (bKeyExists)
-		{
-			CertFreeCertificateContext(pCert);
-			CertCloseStore(hCertStore, 0);
-			if (MessageBoxW(NULL, L"具有此名称的FIDO键似乎已经存在。" \
-				L"PuTTY CAC可能无法确定要使用哪个密钥。是否确实要继续？？",
-				L"检测到FIDO重复密钥", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES)
-			{
-				sfree(szDisplayName);
-				sfree(szAppId);
-				return;
-			}
-		}
-
-		// fetch options from resident key and verification boxes
-		int bResidentKey = (dlg_radiobutton_get(fidod->fido_resident_radio, dlg) == 0);
-		int bVerificationRequired = (dlg_radiobutton_get(fidod->fido_verification_radio, dlg) == 1);
-
-		// attempt to create key
-		cert_set_busy_cursor(dlg->hwnd, TRUE);
-		BOOL bCreated = fido_create_key(szAlgId, szDisplayName, szAppId, bResidentKey, bVerificationRequired);
-		cert_set_busy_cursor(dlg->hwnd, FALSE);
-		if (bCreated)
-		{
-			// alert user of success and ask about assignment
-			if (MessageBoxW(NULL, L"FIDO密钥创建成功，并且已添加到FIDO缓存中。" \
-				L"是否要将新密钥分配给当前会话？？",
-				L"FIDO密钥创建成功", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) == IDYES)
-			{
-				char* szCert = dupprintf("FIDO:%s", szAppId);
-				conf_set_str(conf, CONF_cert_fingerprint, szCert);
-				conf_set_bool(conf, CONF_cert_attempt_auth, 1);
-				sfree(szCert);
-			}
-		}
-		else MessageBoxW(NULL, L"PuTTY无法在令牌上创建密钥。请验证" \
-			L"是否使用了兼容的令牌。您也可能输入了错误的PIN，" \
-			L"或者令牌可能不支持所选的算法/参数。",
-			L"FIDO密钥创建失败", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
-
-		sfree(szDisplayName);
-		sfree(szAppId);
-	}
-
-	// handle fido key delete button press
-	if (ctrl == fidod->fido_delete_key_button && event == EVENT_ACTION)
-	{
-		char* szCert = cert_prompt(IDEN_FIDO, FALSE,
-			L"选择要删除的FIDO密钥。如果这是一个驻留密钥，" \
-			L"它也将从令牌中删除。");
-		if (szCert == NULL) return;
-
-		fido_delete_key(szCert);
-		sfree(szCert);
-	}
-
-	// handle key algorithm key combo box population
-	if (ctrl == fidod->fido_algo_combobox && event == EVENT_REFRESH)
-	{
-		dlg_update_start(ctrl, dlg);
-		dlg_listbox_clear(ctrl, dlg);
-		for (int iIndex = 0; iIndex < _countof(szAlgTable); iIndex++)
-			dlg_listbox_add(ctrl, dlg, szAlgTable[iIndex]);
-		dlg_listbox_select(ctrl, dlg, 0);
-		dlg_update_done(ctrl, dlg);
-	}
-
-	// default text for display name
-	if (ctrl == fidod->fido_display_text && event == EVENT_REFRESH)
-	{
-		dlg_editbox_set(ctrl, dlg, "SSH FIDO Key");
-	}
-
-	// default text for application name
-	if (ctrl == fidod->fido_app_text && event == EVENT_REFRESH)
-	{
-		dlg_editbox_set(ctrl, dlg, "ssh:");
-	}
-
-	// handle default radio bottom selection
-	if (ctrl == fidod->fido_resident_radio && event == EVENT_REFRESH ||
-		ctrl == fidod->fido_verification_radio && event == EVENT_REFRESH)
-	{
-		dlg_radiobutton_set(ctrl, dlg, 0);
-	}
-}
-
-struct capi_data {
-	dlgcontrol* capi_create_key_button, * capi_delete_key_button, * capi_provider_radio, * capi_algo_combobox,
-		* capi_name_text, * capi_no_expired_checkbox, * capi_smartcard_only_checkbox, * capi_trusted_certs_checkbox,
-		* cert_store_button;
-};
-
-void capi_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
-{
-	Conf* conf = (Conf*)data;
-
-	struct capi_data* capid = (struct capi_data*)ctrl->context.p;
-	static const char* szAlgTable[] = {
-		"rsa-1024",
-		"rsa-2048",
-		"rsa-3072",
-		"rsa-4096",
-		"ecdsa-sha2-nistp256",
-		"ecdsa-sha2-nistp384",
-		"ecdsa-sha2-nistp521"
-	};
-
-	// handle certificate filter - ignore expired
-	if (ctrl == capid->capi_no_expired_checkbox && event == EVENT_REFRESH)
-		dlg_checkbox_set(ctrl, dlg, cert_ignore_expired_certs(CERT_QUERY));
-	if (ctrl == capid->capi_no_expired_checkbox && event == EVENT_VALCHANGE)
-		cert_ignore_expired_certs(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
-
-	// handle certificate filter - smartcard only expired
-	if (ctrl == capid->capi_smartcard_only_checkbox && event == EVENT_REFRESH)
-		dlg_checkbox_set(ctrl, dlg, cert_smartcard_certs_only(CERT_QUERY));
-	if (ctrl == capid->capi_smartcard_only_checkbox && event == EVENT_VALCHANGE)
-		cert_smartcard_certs_only(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
-
-	// handle certificate filter - trusted only
-	if (ctrl == capid->capi_trusted_certs_checkbox && event == EVENT_REFRESH)
-		dlg_checkbox_set(ctrl, dlg, cert_trusted_certs_only(CERT_QUERY));
-	if (ctrl == capid->capi_trusted_certs_checkbox && event == EVENT_VALCHANGE)
-		cert_trusted_certs_only(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
-
-	// handle key algorithm key combo box population
-	if (ctrl == capid->capi_algo_combobox && event == EVENT_REFRESH)
-	{
-		dlg_update_start(ctrl, dlg);
-		dlg_listbox_clear(ctrl, dlg);
-		for (int iIndex = 0; iIndex < _countof(szAlgTable); iIndex++)
-			dlg_listbox_add(ctrl, dlg, szAlgTable[iIndex]);
-		dlg_listbox_select(ctrl, dlg, 1);
-		dlg_update_done(ctrl, dlg);
-	}
-
-	// handle capi key create button press
-	if (ctrl == capid->capi_create_key_button && event == EVENT_ACTION)
-	{
-        // fetch options for provider type
-        int bHardwareToken = (dlg_radiobutton_get(capid->capi_provider_radio, dlg) == 0);
-
-		// special alert about unusual types
-		const char* szAlgId = szAlgTable[dlg_listbox_index(capid->capi_algo_combobox, dlg)];
-		if (bHardwareToken && (strcmp(szAlgId, "rsa-4096") == 0 || strcmp(szAlgId, "ecdsa-sha2-nistp521") == 0) &&
-			MessageBoxW(NULL, L"PuTTY CAC支持所选算法，但许多安全令牌不支持。" \
-				L"因此，密钥创建可能会失败。是否要继续？？",
-				L"CAPI密钥类型警告", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) != IDYES) return;
-
-		char* szSubjectName = dlg_editbox_get(capid->capi_name_text, dlg);
-		if (strlen(szSubjectName) == 0)
-		{
-			MessageBoxW(NULL, L"必须为证书指定使用者名称！！",
-				L"无使用者名称", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
-			sfree(szSubjectName);
-			return;
-		}
-
-        // attempt to create certificate
-        cert_set_busy_cursor(dlg->hwnd, TRUE);
-        char* szCert = cert_capi_create_key(szAlgId, szSubjectName, bHardwareToken);
-        cert_set_busy_cursor(dlg->hwnd, FALSE);
-        if (szCert != NULL)
-        {
-            if (MessageBoxW(NULL, L"已成功创建证书。" \
-                L"是否要将新证书分配给当前会话？？",
-                L"CAPI证书创建成功", MB_SYSTEMMODAL | MB_ICONQUESTION | MB_YESNO) == IDYES)
-            {
-                conf_set_str(conf, CONF_cert_fingerprint, szCert);
-                conf_set_bool(conf, CONF_cert_attempt_auth, 1);                   
-            }
-            sfree(szCert);
-        }
-        else
-        {
-            MessageBoxW(NULL, L"PuTTY无法创建证书。" \
-                L"对于硬件令牌，请验证是否连接了兼容令牌。" \
-                L"您也可能错误地输入了PIN，" \
-                L"或者令牌可能不支持所选算法。",
-                L"CAPI证书创建失败", MB_SYSTEMMODAL | MB_ICONERROR | MB_OK);
-        }
-
-		sfree(szSubjectName);
-	}
-
-	// handle capi key delete button press
-	if (ctrl == capid->capi_delete_key_button && event == EVENT_ACTION)
-	{
-		char* szCert = cert_prompt(IDEN_CAPI, FALSE,
-			L"选择要删除的CAPI密钥。如果此密钥位于智能卡或令牌上，" \
-			L"PuTTY也将尝试从那里删除它。");
-		if (szCert == NULL) return;
-
-		cert_capi_delete_key(szCert);
-		sfree(szCert);
-	}
-
-	// handle oepn certificate store button press
-	if (ctrl == capid->cert_store_button && event == EVENT_ACTION)
-	{
-		ShellExecuteW(NULL, L"open", L"certmgr.msc", NULL, NULL, SW_SHOWNORMAL);
-	}
-
-	// handle default radio bottom selection
-	if (ctrl == capid->capi_provider_radio && event == EVENT_REFRESH)
-	{
-		dlg_radiobutton_set(ctrl, dlg, 0);
-	}
-}
-
-void cert_x509_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
-{
-	// Global setting shared by PuTTY and Pageant, not per-session
-	if (event == EVENT_REFRESH)
-		dlg_checkbox_set(ctrl, dlg, cert_auth_x509_enabled(CERT_QUERY));
-	if (event == EVENT_VALCHANGE)
-		cert_auth_x509_enabled(dlg_checkbox_get(ctrl, dlg) ? CERT_SET : CERT_UNSET);
-}
-
-struct portable_data {
-	dlgcontrol* portable_export_button;
-	dlgcontrol* portable_import_button;
-	dlgcontrol* portable_path_text;
-};
-
-void portable_event_handler(dlgcontrol* ctrl, dlgparam* dlg, void* data, int event)
-{
-	struct portable_data* portd = (struct portable_data*)ctrl->context.p;
-	(void)data;
-
-	if (ctrl == portd->portable_export_button && event == EVENT_REFRESH)
-	{
-		WCHAR sPathW[MAX_PATH];
-		char sPathA[MAX_PATH];
-		if (cert_portable_get_settings_path(sPathW))
-			WideCharToMultiByte(CP_ACP, 0, sPathW, -1, sPathA, sizeof(sPathA), NULL, NULL);
-		else
-			strcpy(sPathA, "<path unavailable>");
-		dlg_text_set(portd->portable_path_text, dlg, sPathA);
-	}
-
-	if (ctrl == portd->portable_export_button && event == EVENT_ACTION)
-	{
-		if (cert_portable_enabled())
-		{
-			MessageBoxW(NULL,
-				L"无法导出设置，因为 putty.dat 已经存在。\n\n"
-				L"请先关闭所有 PuTTY-CAC 程序\n然后在导出注册表设置之前删除或重命名 putty.dat。",
-				L"PuTTY-CAC 便携提示", MB_OK | MB_ICONINFORMATION);
-			return;
-		}
-
-		if (cert_portable_export())
-		{
-			if (MessageBoxW(NULL,
-					L"设置已成功导出到 putty.dat。\n\n"
-					L"重启 PuTTY 以便开始使用可移植设置文件？",
-					L"PuTTY-CAC 便携提示", MB_YESNO | MB_ICONQUESTION) == IDYES)
-			{
-				WCHAR sExe[MAX_PATH];
-				STARTUPINFOW si = { .cb = sizeof(si) };
-				PROCESS_INFORMATION pi = {0};
-				if (GetModuleFileNameW(NULL, sExe, MAX_PATH) > 0)
-					CreateProcessW(sExe, NULL, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
-				ExitProcess(0);
-			}
-		}
-		else
-			MessageBoxW(NULL, L"导出设置到 putty.dat 失败。",
-				L"PuTTY-CAC 便携提示", MB_OK | MB_ICONERROR);
-	}
-
-	if (ctrl == portd->portable_import_button && event == EVENT_ACTION)
-	{
-		if (!cert_portable_settings_exists())
-		{
-			MessageBoxW(NULL,
-				L"无法导入设置，因为 putty.dat 不存在。",
-				L"PuTTY-CAC 便携提示", MB_OK | MB_ICONINFORMATION);
-			return;
-		}
-
-		if (MessageBoxW(NULL,
-				L"从 putty.dat 将设置导入到 Windows 注册表？\n\n"
-				L"HKCU\\Software\\SimonTatham 下的现有设置将被更新。\n\n"
-				L"警告：PuTTY-CAC 将在 putty.dat 存在时继续使用它！！\n"
-				L"关闭所有 PuTTY 程序，然后删除或重命名 putty.dat\n"
-				L"以便使导入注册表的设置生效。",
-				L"PuTTY-CAC 便携提示", MB_YESNO | MB_ICONQUESTION) == IDYES)
-		{
-			if (cert_portable_import())
-				MessageBoxW(NULL, L"已成功从 putty.dat 导入设置。",
-					L"PuTTY-CAC 便携提示", MB_OK | MB_ICONINFORMATION);
-			else
-				MessageBoxW(NULL,
-					L"导入设置失败！请确保 putty.dat 存在且有效。",
-					L"PuTTY-CAC 便携提示", MB_OK | MB_ICONERROR);
-		}
-	}
-}
-#endif // PUTTY_CAC
 
 static void sessionsaver_data_free(void *ssdv)
 {
@@ -3546,7 +3528,7 @@ void setup_config_box(struct controlbox *b, bool midsession,
 					NO_SHORTCUT, HELPCTX(no_help), cert_x509_event_handler, P(NULL));
 			}
 			ctrl_text(s, "注意：X.509v3证书认证还处于实验阶段。这是一个" \
-				"全局设置(与 Pageant 共享),而不是每个会话单独设置。" \
+				"全局设置(与Pageant共享),而不是每个会话单独设置。" \
 				"大多数SSH服务器和设备不支持RFC 6187中规定的X.509v3认证。", HELPCTX(no_help));
 
 			/*

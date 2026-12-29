@@ -9,7 +9,23 @@ struct ssh2_userkey;
 struct ssh_keyalg;
 struct strbuf;
 
+typedef struct cert_mldsa_params
+{
+	LPCSTR oid;
+	DWORD public_len, signature_len;
+	const struct ssh_keyalg *raw, *x509;
+} cert_mldsa_params;
+
 #ifdef PUTTY_CAC_SSH_TYPES_DEFINED
+struct cert_mldsa_key
+{
+	ssh_key sshk;
+	strbuf *public_key, *cert_body;
+};
+
+extern const ssh_keyalg ssh_mldsa_44, ssh_mldsa_65, ssh_mldsa_87;
+extern const ssh_keyalg ssh_x509v3_mldsa_44, ssh_x509v3_mldsa_65, ssh_x509v3_mldsa_87;
+
 struct x509_ssh_rsa_key
 {
 	struct RSAKey rsa;
@@ -62,17 +78,14 @@ EXTERN BOOL cert_context_matches_sha1(PCCERT_CONTEXT pCertContext,
 	LPCBYTE pbThumb);
 EXTERN BOOL cert_keyalg_is_rsa(const struct ssh_keyalg * vt);
 EXTERN BOOL cert_keyalg_is_ecdsa(const struct ssh_keyalg * vt);
+EXTERN const cert_mldsa_params *cert_mldsa_by_alg(const struct ssh_keyalg *alg);
+EXTERN const cert_mldsa_params *cert_mldsa_by_name(LPCSTR name);
 EXTERN BOOL cert_hash_alg(LPCSTR szAlgo, DWORD iHashRequest,
 	DWORD * piHashAlg, LPCWSTR * psHashAlgId);
 EXTERN BOOL cert_parse_x509_public_blob(LPCSTR szKeyAlg,
 	LPCBYTE pBlob, size_t iBlobLen,
 	LPCBYTE * ppBody, size_t * piBodyLen,
 	LPCBYTE * ppLeafCert, size_t * piLeafCertLen);
-EXTERN BOOL cert_der_read_tlv(LPCBYTE * ppData, LPCBYTE pEnd,
-	PBYTE pTag, LPCBYTE * ppValue, size_t * piValueLen);
-EXTERN BOOL cert_x509_subject_public_key(LPCBYTE pCert, size_t iCertLen,
-	LPCBYTE * ppAlgorithm, size_t * piAlgorithmLen,
-	LPCBYTE * ppPublicKey, size_t * piPublicKeyLen);
 EXTERN BOOL cert_x509_rsa_public_key(LPCBYTE pCert, size_t iCertLen,
 	LPCBYTE * ppModulus, size_t * piModulusLen,
 	LPCBYTE * ppExponent, size_t * piExponentLen);
@@ -87,6 +100,7 @@ EXTERN BOOL cert_check_valid(LPCSTR szIden, PCCERT_CONTEXT pCertContext);
 EXTERN LPSTR cert_get_cert_thumbprint(LPCSTR szIden, PCCERT_CONTEXT pCertContext);
 EXTERN BOOL cert_save_cert_list_enabled(CERT_SETCMD iCommand);
 EXTERN BOOL cert_cache_enabled(CERT_SETCMD iCommand);
+EXTERN BOOL cert_forget_pin_on_removal(CERT_SETCMD iCommand);
 EXTERN BOOL cert_auth_prompting(CERT_SETCMD iCommand);
 EXTERN BOOL cert_smartcard_certs_only(CERT_SETCMD iCommand);
 EXTERN BOOL cert_ignore_expired_certs(CERT_SETCMD iCommand);
@@ -94,6 +108,7 @@ EXTERN BOOL cert_trusted_certs_only(CERT_SETCMD iCommand);
 EXTERN BOOL cert_allow_any_cert(CERT_SETCMD iCommand);
 EXTERN BOOL cert_auto_load_certs(CERT_SETCMD iCommand);
 EXTERN BOOL cert_auth_x509_enabled(CERT_SETCMD iCommand);
+EXTERN BOOL cert_provider_keys_first(CERT_SETCMD iCommand);
 EXTERN LPCSTR cert_ignore_cert_name(LPCSTR sValue);
 EXTERN BOOL cert_cmdline_parse(LPCSTR sCommand);
 EXTERN DWORD cert_menu_flags(BOOL(*func)(CERT_SETCMD iCommand));
@@ -107,10 +122,10 @@ EXTERN BOOL cert_sign_for_keyalg(LPCSTR szCert,
 EXTERN VOID cert_set_busy_cursor(HWND hWnd, BOOL bBusy);
 EXTERN VOID cert_set_parent_hwnd(HWND hWnd);
 EXTERN HWND cert_get_parent_hwnd(VOID);
-EXTERN HRESULT fido_get_last_error(VOID);
-EXTERN LPCWSTR fido_get_last_error_name(VOID);
+EXTERN void cert_copy_to_clipboard(HWND hwnd, const char *text);
 EXTERN LPSTR cert_key_string(LPCSTR szCert, BOOL bIncludeSubject);
 EXTERN LPSTR cert_subject_string(LPCSTR szCert);
+EXTERN PCCERT_CONTEXT cert_select_certificate(LPCSTR szIden, BOOL bAutoSelect, LPCWSTR sCustomPrompt);
 EXTERN LPSTR cert_prompt(LPCSTR szIden, BOOL bAutoSelect, LPCWSTR sCustomPrompt);
 EXTERN BOOL cert_test_hash(LPCSTR szCert, DWORD iHashRequest);
 EXTERN BOOL cert_confirm_signing(LPCSTR sFingerPrint, LPCSTR sComment,
@@ -119,21 +134,20 @@ EXTERN BOOL cert_sign(struct ssh2_userkey * userkey,
 	LPCBYTE pExpectedBlob, size_t iExpectedBlobLen,
 	LPCBYTE pDataToSign, int iDataToSignLen, int iAgentFlags,
 	struct strbuf * pSignature);
-EXTERN BOOL cert_public_blob_matches(struct ssh2_userkey * userkey,
-	LPCBYTE pExpectedBlob, size_t iExpectedBlobLen);
-EXTERN BOOL cert_build_x509_public_blob_body(PCCERT_CONTEXT pCertContext, HCERTSTORE hCertStore,
-	unsigned char ** ppBlob, size_t * pBlobLen);
 EXTERN struct ssh2_userkey * cert_load_key_with_x509(LPCSTR szCert, BOOL bAttemptX509);
 EXTERN struct ssh2_userkey * cert_load_key(LPCSTR szCert);
 EXTERN VOID cert_display_cert(LPCSTR szCert, HWND hWnd);
 EXTERN int cert_all_certs(LPSTR ** pszCert);
 EXTERN LPBYTE cert_get_hash(LPCSTR szAlgo, LPCBYTE pDataToHash, DWORD iDataToHashSize, DWORD * iHashedDataSize, BOOL bPrependDigest);
-EXTERN PVOID cert_pin(LPSTR szCert, BOOL bWide, LPVOID szPin, PBOOL pbCached);
+EXTERN PVOID cert_pin(LPCSTR szCert, BOOL bWide, PBOOL pbCached);
+EXTERN void cert_cache_pin(LPCSTR szCert, BOOL bWide, const void *szPin);
 EXTERN VOID cert_pin_clear(LPCSTR szCert);
 EXTERN PVOID cert_prompt_pin(BOOL bWide);
+EXTERN void cert_capi_expire_pins(void);
 EXTERN BOOL cert_capi_delete_key(LPCSTR szCert);
-EXTERN BOOL fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplication, BOOL bResidentKey, BOOL bUserVerification);
-EXTERN BOOL fido_delete_key(LPCSTR szCert);
+EXTERN HRESULT fido_create_key(LPCSTR szAlgName, LPCSTR szDisplayName, LPCSTR szApplication,
+	BOOL bResidentKey, BOOL bUserVerification);
+EXTERN BOOL fido_delete_key(void);
 EXTERN VOID fido_import_keys();
 EXTERN LPSTR fido_import_openssh_key();
 EXTERN VOID fido_clear_keys();

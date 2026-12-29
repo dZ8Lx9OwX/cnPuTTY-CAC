@@ -22,7 +22,12 @@ static bool wm_copydata_agent_exists(void)
         return true;
 }
 
+#ifdef PUTTY_CAC
+static void wm_copydata_agent_query_id(
+    strbuf *query, void **out, int *outlen, ULONG_PTR request_id)
+#else
 static void wm_copydata_agent_query(strbuf *query, void **out, int *outlen)
+#endif
 {
     HWND hwnd;
     char *mapname;
@@ -79,14 +84,26 @@ static void wm_copydata_agent_query(strbuf *query, void **out, int *outlen)
 
     filemap = CreateFileMapping(INVALID_HANDLE_VALUE, psa, PAGE_READWRITE,
                                 0, AGENT_MAX_MSGLEN, mapname);
+#ifdef PUTTY_CAC
+    if (!filemap || GetLastError() == ERROR_ALREADY_EXISTS)
+        goto cleanup;
+    p = MapViewOfFile(filemap, FILE_MAP_WRITE, 0, 0, 0);
+    if (!p)
+        goto cleanup;
+#else
     if (filemap == NULL || filemap == INVALID_HANDLE_VALUE) {
         sfree(mapname);
         return;                        /* *out == NULL, so failure */
     }
     p = MapViewOfFile(filemap, FILE_MAP_WRITE, 0, 0, 0);
+#endif
     strbuf_finalise_agent_query(query);
     memcpy(p, query->s, query->len);
+#ifdef PUTTY_CAC
+    cds.dwData = request_id;
+#else
     cds.dwData = AGENT_COPYDATA_ID;
+#endif
     cds.cbData = 1 + strlen(mapname);
     cds.lpData = mapname;
 
@@ -117,11 +134,30 @@ static void wm_copydata_agent_query(strbuf *query, void **out, int *outlen)
         }
     }
     UnmapViewOfFile(p);
+
+#ifdef PUTTY_CAC
+  cleanup:
+    if (filemap)
+        CloseHandle(filemap);
+#else
     CloseHandle(filemap);
+#endif
     sfree(mapname);
     if (psd)
         LocalFree(psd);
 }
+
+#ifdef PUTTY_CAC
+static void wm_copydata_agent_query(strbuf *query, void **out, int *outlen)
+{
+    wm_copydata_agent_query_id(query, out, outlen, AGENT_COPYDATA_ID);
+}
+
+void agent_query_local_provider(strbuf *query, void **out, int *outlen)
+{
+    wm_copydata_agent_query_id(query, out, outlen, PAGEANT_PROVIDER_COPYDATA_ID);
+}
+#endif
 
 Socket *agent_connect(Plug *plug)
 {

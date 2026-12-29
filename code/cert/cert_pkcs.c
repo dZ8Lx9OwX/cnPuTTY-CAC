@@ -9,6 +9,7 @@
 
 #include "ssh.h"
 #include "mpint.h"
+#include "ecc.h"
 
 #define DEFINE_VARIABLES
 #include "cert_pkcs.h"
@@ -43,10 +44,6 @@ void pkcs_lookup_token_cert(CK_FUNCTION_LIST_PTR pFunctionList,
 	LPCSTR szLibrary, LPCBYTE pbThumb,
 	CK_SESSION_HANDLE_PTR phSession, CK_OBJECT_HANDLE_PTR phObject,
 	CK_ATTRIBUTE aFindCriteria[], CK_ULONG iFindCriteria, BOOL bReturnFirst);
-
-// abbreviated ecc structures since they are hidden in the ecc code
-struct WeierstrassPoint { mp_int *X, *Y, *Z; WeierstrassCurve *wc; };
-struct WeierstrassCurve { mp_int *p; MontyContext *mc; ModsqrtContext *sc; mp_int *a, *b; };
 
 #define PKCS_MAX_ECDSA_COORDINATE_SIZE 66
 
@@ -167,53 +164,47 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 	CK_FUNCTION_LIST_PTR pFunctionList = cert_pkcs_load_library(szLibrary);
 	if (pFunctionList == NULL) return NULL;
 
-	// handle lookup of rsa key
-	LPBYTE pLookupValue = NULL;
+	// Match the token public key to the selected certificate.
+	LPBYTE pLookupValue = NULL, pModulus = NULL;
+	BYTE pEncoded[4 + 2 * PKCS_MAX_ECDSA_COORDINATE_SIZE];
 	CK_ULONG iLookupSize = 0;
 	CK_KEY_TYPE oType = 0;
 	CK_ATTRIBUTE_TYPE oAttribute = 0;
+	const cert_mldsa_params *mldsa = cert_mldsa_by_alg(userkey->key->vt);
 
-	// ecdsa
-	if (cert_keyalg_is_ecdsa(userkey->key->vt))
+	if (mldsa)
+	{
+		struct cert_mldsa_key *key = container_of(userkey->key, struct cert_mldsa_key, sshk);
+		oType = CKK_ML_DSA;
+		oAttribute = CKA_VALUE;
+		iLookupSize = mldsa->public_len;
+		pLookupValue = key->public_key->u;
+	}
+	else if (cert_keyalg_is_ecdsa(userkey->key->vt))
 	{
 		oType = CKK_EC;
 		oAttribute = CKA_EC_POINT;
 		struct ecdsa_key *ec = container_of(userkey->key, struct ecdsa_key, sshk);
 
-		// determine key size (the length of x and y must be same and be bit count of finite field p).
-		size_t iKeySize = (mp_get_nbits(ec->publicKey->wc->p) + 7) / 8;
-		
-		// combine the x and y bytes in to a continuous structure
-		BYTE pDataToEncode[1 + 2 * PKCS_MAX_ECDSA_COORDINATE_SIZE];
+		// Encode the affine point as the DER octet string used by CKA_EC_POINT.
+		size_t iKeySize = ec->curve->fieldBytes;
+		BYTE pPoint[1 + 2 * PKCS_MAX_ECDSA_COORDINATE_SIZE] = { 0x04 };
 		if (iKeySize > PKCS_MAX_ECDSA_COORDINATE_SIZE) return NULL;
-		pDataToEncode[0] = 0x04;
-		mp_int * X = monty_export(ec->curve->w.wc->mc, ec->publicKey->X);
-		mp_int * Y = monty_export(ec->curve->w.wc->mc, ec->publicKey->Y);
+		mp_int *x, *y;
+		ecc_weierstrass_get_affine(ec->publicKey, &x, &y);
 		for (size_t i = 0; i < iKeySize; i++)
 		{
-			pDataToEncode[1 + i] = mp_get_byte(X, i);
-			pDataToEncode[1 + i + iKeySize] = mp_get_byte(Y, i);
+			pPoint[iKeySize - i] = mp_get_byte(x, i);
+			pPoint[2 * iKeySize - i] = mp_get_byte(y, i);
 		}
-		mp_free(X);
-		mp_free(Y);
+		mp_free(x);
+		mp_free(y);
 
-		// reverse for big-endian
-		cert_reverse_array(1 + pDataToEncode, iKeySize);
-		cert_reverse_array(1 + pDataToEncode + iKeySize, iKeySize);
-
-		// encode the structure and an der octet string
-		CRYPT_DATA_BLOB tDataToEncode = { 1 + iKeySize + iKeySize, pDataToEncode };
-		CRYPT_ENCODE_PARA tParam = { sizeof(CRYPT_ENCODE_PARA),
-			(PFN_CRYPT_ALLOC)malloc, (PFN_CRYPT_FREE)free };
-		BOOL bEncodeResult = CryptEncodeObjectEx(PKCS_7_ASN_ENCODING, X509_OCTET_STRING,
-			&tDataToEncode, CRYPT_ENCODE_ALLOC_FLAG, &tParam, &pLookupValue, &iLookupSize);
-
-		// ensure encoding was successful
-		if (bEncodeResult == FALSE)
-		{
-			if (pLookupValue != NULL) free(pLookupValue);
-			return NULL;
-		}
+		CRYPT_DATA_BLOB tPoint = { (DWORD)(1 + 2 * iKeySize), pPoint };
+		iLookupSize = sizeof(pEncoded);
+		if (!CryptEncodeObjectEx(X509_ASN_ENCODING, X509_OCTET_STRING, &tPoint,
+			0, NULL, pEncoded, &iLookupSize)) return NULL;
+		pLookupValue = pEncoded;
 	}
 
 	// rsa
@@ -223,7 +214,7 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 		oAttribute = CKA_MODULUS;
 		struct RSAKey * rsa = container_of(userkey->key, struct RSAKey, sshk);
 		iLookupSize = rsa->bytes;
-		pLookupValue = malloc(iLookupSize);
+		pLookupValue = pModulus = malloc(iLookupSize);
 		if (pLookupValue == NULL) return NULL;
 		for (int i = 0; i < iLookupSize; i++)
 		{
@@ -250,7 +241,7 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 		&hPublicKey, aFindPubCriteria, _countof(aFindPubCriteria), TRUE);
 
 	// cleanup the modulus since we no longer need it
-	free(pLookupValue);
+	free(pModulus);
 
 	// check for error
 	if (hSession == CK_INVALID_HANDLE || hPublicKey == CK_INVALID_HANDLE)
@@ -294,12 +285,14 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 	CK_ATTRIBUTE aFindPrivateCriteria[] = {
 		{ CKA_CLASS,    &iPrivateType,	sizeof(CK_OBJECT_CLASS) },
 		{ CKA_ID,		pSharedKeyId,	iSize },
+		{ CKA_KEY_TYPE, &oType, sizeof(oType) },
 	};
+	CK_ULONG privateCriteriaCount = mldsa ? _countof(aFindPrivateCriteria) : 2;
 
 	// attempt to lookup the private key without logging in
 	CK_OBJECT_HANDLE hPrivateKey;
 	CK_ULONG iCertListSize = 0;
-	if ((pFunctionList->C_FindObjectsInit(hSession, aFindPrivateCriteria, _countof(aFindPrivateCriteria))) != CKR_OK ||
+	if (pFunctionList->C_FindObjectsInit(hSession, aFindPrivateCriteria, privateCriteriaCount) != CKR_OK ||
 		pFunctionList->C_FindObjects(hSession, &hPrivateKey, 1, &iCertListSize) != CKR_OK ||
 		pFunctionList->C_FindObjectsFinal(hSession) != CKR_OK)
 	{
@@ -314,7 +307,7 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 	if (iCertListSize == 0)
 	{
 		BOOL bCached = FALSE;
-		LPSTR szPin = bProtectedAuthentication ? NULL : cert_pin(userkey->comment, FALSE, NULL, &bCached);
+		LPSTR szPin = bProtectedAuthentication ? NULL : cert_pin(userkey->comment, FALSE, &bCached);
 		if (!bProtectedAuthentication && szPin == NULL)
 		{
 			// error
@@ -352,7 +345,7 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 		// add to pin cache if enabled
 		if (szPin != NULL && cert_cache_enabled(CERT_QUERY))
 		{
-			cert_pin(userkey->comment, FALSE, szPin, NULL);
+			cert_cache_pin(userkey->comment, FALSE, szPin);
 		}
 
 		// cleanup creds
@@ -361,7 +354,7 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 
 		// attempt to lookup the private key
 		iCertListSize = 0;
-		if ((pFunctionList->C_FindObjectsInit(hSession, aFindPrivateCriteria, _countof(aFindPrivateCriteria))) != CKR_OK ||
+		if (pFunctionList->C_FindObjectsInit(hSession, aFindPrivateCriteria, privateCriteriaCount) != CKR_OK ||
 			pFunctionList->C_FindObjects(hSession, &hPrivateKey, 1, &iCertListSize) != CKR_OK ||
 			pFunctionList->C_FindObjectsFinal(hSession) != CKR_OK)
 		{
@@ -393,23 +386,20 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 		hSession, hPrivateKey, &tAlwaysAuthenticate, 1) == CKR_OK &&
 		tAlwaysAuthenticate.ulValueLen == sizeof(bAlwaysAuthenticateValue) && bAlwaysAuthenticateValue == CK_TRUE;
 
-	// the message to send contains the static sha1 oid header
-	// followed by a sha1 hash of the data sent from the host
-	DWORD iHashSize = 0;
-	LPBYTE pHashData = cert_get_hash(sHashAlgName, pDataToSign, iDataToSignLen, &iHashSize, TRUE);
-	if (pHashData == NULL)
+	// CKM_ML_DSA signs the complete message and defaults to an empty context.
+	DWORD inputLen = iDataToSignLen;
+	LPBYTE digest = mldsa ? NULL : cert_get_hash(sHashAlgName, pDataToSign, iDataToSignLen, &inputLen, TRUE);
+	CK_BYTE_PTR input = mldsa ? (CK_BYTE_PTR)pDataToSign : digest;
+	if (input == NULL)
 	{
 		pFunctionList->C_CloseSession(hSession);
 		return NULL;
 	}
 
-	// setup the signature process to sign using the rsa private key on the card 
 	CK_MECHANISM tSignMech = { 0 };
-	tSignMech.mechanism = (oType == CKK_RSA) ? CKM_RSA_PKCS : CKM_ECDSA;
-	tSignMech.pParameter = NULL;
-	tSignMech.ulParameterLen = 0;
+	tSignMech.mechanism = mldsa ? CKM_ML_DSA : oType == CKK_RSA ? CKM_RSA_PKCS : CKM_ECDSA;
 
-	// create the hash value
+	// Sign with the token's private key.
 	CK_BYTE_PTR pSignature = NULL;
 	CK_ULONG iSignatureLen = 0;
 	CK_RV iResult = CKR_OK;
@@ -440,32 +430,26 @@ BYTE * cert_pkcs_sign(struct ssh2_userkey * userkey, LPCBYTE pDataToSign, int iD
 	}
 
 	if (iResult != CKR_OK ||
-		(iResult = pFunctionList->C_Sign(hSession, pHashData, iHashSize, NULL, &iSignatureLen)) != CKR_OK ||
-		(iResult = pFunctionList->C_Sign(hSession, pHashData, iHashSize,
+		(iResult = pFunctionList->C_Sign(hSession, input, inputLen, NULL, &iSignatureLen)) != CKR_OK ||
+		(mldsa && iSignatureLen != mldsa->signature_len) ||
+		(iResult = pFunctionList->C_Sign(hSession, input, inputLen,
 			pSignature = snewn(iSignatureLen, CK_BYTE), &iSignatureLen)) != CKR_OK)
 	{
-		// report signing errors
-		if (iResult == CKR_KEY_TYPE_INCONSISTENT)
+		// Let the SSH client or agent report ML-DSA failures without opening a modal dialog.
+		if (!mldsa)
 		{
-			LPCSTR szMessage = "PKCS库报告所选证书无法用于签名数据。";
-			MessageBox(NULL, szMessage, "PuTTY PKCS签名问题", MB_OK | MB_ICONERROR);
+			LPCSTR szMessage = iResult == CKR_KEY_TYPE_INCONSISTENT ?
+				"PKCS 库返回所选证书不能用来签名数据。" :
+				"PKCS 库在尝试执行签名操作时遇到了错误。";
+			MessageBox(NULL, szMessage, "PuTTY PKCS 签名问题", MB_OK | MB_ICONERROR);
 		}
-		else
-		{
-			LPCSTR szMessage = "PKCS库在尝试执行签名操作时遇到错误。";
-			MessageBox(NULL, szMessage, "PuTTY PKCS签名问题", MB_OK | MB_ICONERROR);
-		}
-
-		// something failed so cleanup signature
-		if (pSignature != NULL)
-		{
-			sfree(pSignature);
-			pSignature = NULL;
-		}
+		sfree(pSignature);
+		pSignature = NULL;
+		iSignatureLen = 0;
 	}
 
 	// return the signature to the caller
-	sfree(pHashData);
+	sfree(digest);
 	*iSigLen = iSignatureLen;
 	pFunctionList->C_CloseSession(hSession);
 	return pSignature;
